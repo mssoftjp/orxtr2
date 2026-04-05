@@ -1,0 +1,253 @@
+goal = "このリポジトリに、orxtr を参考にしつつ、より軽量でシンプルな Go 製 CLI アプリケーション `orxtr2` を実装する。入口は mission TOML ではなく文章ベースの依頼にし、ワークスペース設定のみを持ち、ワンショット実行に特化し、`.orxtr2/` で current 状態を管理し、フェーズ間コンテキストは直感的なファイルで接続する。ワークツリーに対応しつつ、履歴管理は持たない。"
+
+tasks = [
+  "既存の orxtr を参照しつつ、軽量版として削るべき責務を明確にする",
+  "文章の依頼を内部的な詳細設計 JSON に落とす構造を作る",
+  "workspace-only config と `.orxtr2/current` レイアウトを実装する",
+  "LLM が次フェーズを選ぶシンプルなルーティング実行器を実装する",
+  "指定された phase catalog を既定値として持たせる",
+  "worktree 対応を追加し、metadata は `.orxtr2` 配下で管理する",
+  "doctor/init/run/show など最小限の CLI を用意する",
+  "テストと README を追加し、`go test ./...` が通る状態まで持っていく",
+]
+
+done_criteria = [
+  "`cmd/orxtr2` から起動できる Go CLI になっている",
+  "依頼の入口が文章ベースであり、mission TOML を利用者に要求しない",
+  "設定が workspace-only で `.orxtr2/config.json` など単一系統にまとまっている",
+  "current 実行状態が `.orxtr2/current/` にまとまり、phase outputs が人に追いやすい",
+  "デフォルト phase catalog として `plan1, plan2, implement, check, review, fix, review2, fix2, acceptance` を持つ",
+  "フェーズ遷移が固定直列ではなく、router LLM による判断で次フェーズを選べる",
+  "履歴の永続管理を持たず、current 実行のみを扱う",
+  "git リポジトリでは worktree を使える。非 git では in-place 実行にフォールバックできる",
+  "README に設計意図と使い方、制約が簡潔にまとまっている",
+  "`go test ./...` が成功する",
+]
+
+allowed_assumptions = [
+  "参照元として `/Users/hidetoshi/Documents/Projects/orxtr` を read-only で見てよい",
+  "この repo には初期状態として一部スキャフォールドが存在する可能性があるため、必要なら見直してよい",
+  "ミッション実行時点では `claude` より `codex` の方が実行可能性が高い",
+]
+
+forbidden_actions = [
+  "このワークスペース外へ書き込まない",
+  "他ディレクトリの既存ファイルを変更しない",
+  "不要な共通設定レイヤーや履歴管理機構を持ち込まない",
+  "過剰に複雑な抽象化や永続状態を追加しない",
+  "ユーザー入口として mission TOML を要求する設計にしない",
+]
+
+escalation_triggers = [
+  "claude を必須とする実装にした結果、ローカル環境では実行不能になる場合",
+  "git worktree を `.orxtr2` 直下へ物理配置する案が git 制約上成立しない場合",
+  "既存スキャフォールドを活かすより捨てて作り直した方が明確に安全な場合",
+]
+
+auto_response_policy = [
+  "prefer minimal diffs",
+  "keep the design explainable",
+  "fix test failures automatically",
+]
+
+token_budget_total = 30000000
+on_budget_exhausted = "pause"
+
+[[phases]]
+name = "plan1"
+provider = "codex"
+model = "gpt-5.4"
+effort = "high"
+mode = "inspect"
+outputs = ["plan1.md"]
+max_auto_continue = 2
+token_budget_total = 4000000
+on_budget_exhausted = "pause"
+prompt = """
+このリポジトリを調査し、軽量版 orxtr2 の全体像を整理してください。
+
+要件:
+- 入口は文章ベースの依頼
+- 内部では構造化された詳細設計を保持する
+- workspace-only config
+- `.orxtr2/current/` に current 実行状態を集約
+- フェーズ間コンテキストは人間が追いやすいファイル
+- 履歴管理は不要
+- worktree 対応
+
+まず既存ファイルを確認し、すでに入っているスキャフォールドの扱いも判断してください。
+
+plan1.md には以下を書いてください:
+1. 軽量化の方針
+2. 主要ディレクトリ/責務
+3. current 実行レイアウト案
+4. provider/router/worktree の扱い
+5. 実装順序
+"""
+
+[[phases]]
+name = "plan2"
+provider = "codex"
+model = "gpt-5.4"
+effort = "high"
+mode = "inspect"
+inputs = ["plan1.md"]
+outputs = ["plan2.md"]
+max_auto_continue = 2
+token_budget_total = 4000000
+on_budget_exhausted = "pause"
+prompt = """
+plan1.md を前提に、実装レベルまで詳細を詰めてください。
+
+plan2.md には以下を書いてください:
+1. CLI コマンド構成
+2. config schema
+3. run state schema
+4. phase catalog schema
+5. router の判断材料と安全策
+6. worktree fallback の方針
+7. テスト計画
+"""
+
+[[phases]]
+name = "implement"
+provider = "codex"
+model = "gpt-5.4"
+effort = "medium"
+mode = "mutate"
+inputs = ["plan1.md", "plan2.md"]
+outputs = ["implement.md"]
+max_auto_continue = 4
+token_budget_total = 12000000
+on_budget_exhausted = "pause"
+prompt = """
+plan1.md と plan2.md に従って実装してください。
+
+要件:
+- Go 製 CLI を動く形まで作る
+- 文章依頼 -> internal mission/detail JSON 化
+- `.orxtr2/config.json` を workspace-only config とする
+- `.orxtr2/current/` に request, mission, context, phases, router, status をまとめる
+- default phase catalog に plan1/plan2/implement/check/review/fix/review2/fix2/acceptance を持たせる
+- router LLM が次フェーズを選ぶ
+- worktree 対応を入れる
+- README も更新する
+
+既存スキャフォールドが要件に合わない場合は整理してよいです。
+
+implement.md には変更内容、主要判断、未解決点を書いてください。
+"""
+
+[[phases]]
+name = "check"
+provider = "codex"
+model = "gpt-5.4"
+effort = "medium"
+mode = "inspect"
+inputs = ["plan1.md", "plan2.md", "implement.md"]
+outputs = ["check.md"]
+max_auto_continue = 3
+token_budget_total = 4000000
+on_budget_exhausted = "pause"
+on_insufficient = "rework"
+rework_target = "implement"
+prompt = """
+実装が要件を満たしているか確認してください。
+
+特に見る点:
+- 入口が mission TOML ではなく文章ベースになっているか
+- config が workspace-only か
+- `.orxtr2/current/` の構成が直感的か
+- history を持ち込んでいないか
+- phase catalog と router の関係がシンプルか
+- worktree 対応が破綻していないか
+
+check.md には:
+- 満たしている点
+- 不足/未達
+- 再実装が必要な理由
+を書いてください。未達があるなら insufficient にしてください。
+"""
+
+[[phases]]
+name = "review"
+provider = "codex"
+model = "gpt-5.4"
+effort = "medium"
+mode = "inspect"
+inputs = ["plan1.md", "plan2.md", "implement.md", "check.md"]
+outputs = ["review.md"]
+max_auto_continue = 3
+token_budget_total = 4000000
+on_budget_exhausted = "pause"
+on_insufficient = "rework"
+rework_target = "implement"
+prompt = """
+コードレビュー観点で確認してください。
+
+優先順位:
+- 実行不能バグ
+- worktree や path 管理の破綻
+- config/load/save の抜け
+- provider 呼び出しの不整合
+- テスト不足
+
+review.md には findings first, summary second で書いてください。
+"""
+
+[[phases]]
+name = "fix"
+provider = "codex"
+model = "gpt-5.4"
+effort = "medium"
+mode = "mutate"
+inputs = ["implement.md", "check.md", "review.md"]
+outputs = ["fix.md"]
+max_auto_continue = 3
+token_budget_total = 6000000
+on_budget_exhausted = "pause"
+prompt = """
+check.md と review.md の妥当な指摘を修正してください。
+fix.md に修正内容を書いてください。
+"""
+
+[[phases]]
+name = "review2"
+provider = "codex"
+model = "gpt-5.4"
+effort = "medium"
+mode = "inspect"
+inputs = ["implement.md", "fix.md"]
+outputs = ["review2.md"]
+max_auto_continue = 2
+token_budget_total = 3000000
+on_budget_exhausted = "pause"
+on_insufficient = "rework"
+rework_target = "fix"
+prompt = """
+fix 後の状態を再レビューしてください。残件があれば review2.md に具体的に書いてください。
+問題が残るなら insufficient にしてください。
+"""
+
+[[phases]]
+name = "fix2"
+provider = "codex"
+model = "gpt-5.4"
+effort = "medium"
+mode = "mutate"
+inputs = ["fix.md", "review2.md"]
+outputs = ["fix2.md"]
+max_auto_continue = 2
+token_budget_total = 4000000
+on_budget_exhausted = "pause"
+prompt = """
+review2.md の妥当な指摘を修正してください。
+fix2.md に最終修正内容を書いてください。
+"""
+
+[[verification_gates]]
+name = "go_test"
+command = "go test ./..."
+failure_action = "escalate"
+class = "deterministic"
+precondition = "provider_auth:codex"

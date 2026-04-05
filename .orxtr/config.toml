@@ -1,0 +1,72 @@
+default_provider = "codex"
+default_rule_set = "base"
+context_mode = "auto"
+allow_native_project_instructions = "warn"
+stall_timeout_seconds = 300
+stall_recovery_grace_seconds = 60
+run_timeout_seconds = 0
+heartbeat_interval_seconds = 1
+retention_days = 30
+
+[mission_defaults]
+max_auto_continue = 3
+# token_budget_total = 30000000
+
+[execution_policy]
+allow_outside_git = true
+
+[providers.codex]
+command = "codex"
+model = "gpt-5.4-mini"
+effort = "medium"
+sandbox_inspect = "read-only"
+sandbox_mutate = "workspace-write"
+approval = "never"
+
+[providers.claude]
+command = "claude"
+model = "claude-sonnet-4-6"
+effort = "medium"
+permission_inspect = "dontAsk"
+permission_mutate = "dontAsk"
+allowed_tools_inspect = ["Read", "Grep", "Glob"]
+allowed_tools_mutate = ["Read", "Grep", "Glob", "Edit", "Write", "Bash"]
+
+[providers.copilot]
+command = "copilot"
+
+[context]
+include_git = true
+include_shell = true
+max_git_paths = 100
+
+[ui]
+color = "auto"
+verbose_provider_stderr = false
+notify_level = "default"
+# notify_command = ""
+
+[evaluator]
+enabled = true
+provider = "codex"
+model = ""
+effort = "high"
+timeout_seconds = 300
+
+[evaluator.post_run]
+enabled = true
+
+[evaluator.phase_completion]
+enabled = true
+
+[evaluator.gate_triage]
+enabled = true
+
+[evaluator.conflict_triage]
+enabled = true
+
+[evaluator.failure_triage]
+enabled = true
+
+[evaluator.stall_recovery]
+enabled = true
