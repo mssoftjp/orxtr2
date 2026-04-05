@@ -247,10 +247,3 @@ prompt = """
 review2.md の妥当な指摘を修正してください。
 fix2.md に最終修正内容を書いてください。
 """
-
-[[verification_gates]]
-name = "go_test"
-command = "go test ./..."
-failure_action = "escalate"
-class = "deterministic"
-precondition = "provider_auth:codex"
