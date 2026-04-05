@@ -48,6 +48,7 @@ auto_response_policy = [
   "prefer minimal diffs",
   "keep the design explainable",
   "fix test failures automatically",
+  "keep shell output small and never dump large files in full",
 ]
 
 token_budget_total = 30000000
@@ -76,6 +77,8 @@ prompt = """
 - worktree 対応
 
 まず既存ファイルを確認し、すでに入っているスキャフォールドの扱いも判断してください。
+調査時は出力を小さく保ち、巨大ファイル全文や大量一覧を出さず、必要な範囲だけ読んでください。
+`.git/*`, `coverage.out`, `.DS_Store` のようなノイズは基本的に無視してください。
 
 plan1.md には以下を書いてください:
 1. 軽量化の方針
