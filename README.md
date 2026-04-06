@@ -28,13 +28,15 @@ go run ./cmd/orxtr2 show detail
 go run ./cmd/orxtr2 show phase implement
 ```
 
-`doctor` reports `workspace_root`, `invocation_cwd`, `execution_root`, config source, provider health, worktree state, backup state, and acceptance commands. `show status` uses the same vocabulary for the current run. `show router --json` exposes the latest router decision, including whether it came from deterministic policy, the router model, or fallback.
+`doctor` reports `workspace_root`, `invocation_cwd`, `execution_root`, config source, provider health, worktree state, backup state, and acceptance commands. `show status` uses the same vocabulary for the current run. `show router --json` exposes the latest router decision, including `reason_code` and a normalized `policy` so deterministic routing, acceptance exceptions, and fallback exceptions stay distinguishable.
 
 The JSON surfaces are intentionally stable now:
 
 - `doctor --json` always returns `version`, `config_source`, `current_run`, `worktree`, `backup`, and `acceptance`
 - `show status --json` always returns `version`, `config_source`, `current_run`, `worktree`, and `backup`, even when there is no current run or the workspace config is broken
-- `show router --json` always returns `version`, `path`, and `router.present`, even when no router decision has been written yet
+- `current_run` keeps the same shape across `running`, `retryable_error`, `blocked`, and `done`, including `phase_runs`, `completed_phases`, timestamps, and last artifact paths
+- `backup` always returns `path`, `next_path`, and `replacement_policy`, so `current.next` and `current.bak` are machine-visible
+- `show router --json` always returns `version`, `path`, and `router.present`, plus `reason_code` and `policy` when a decision exists
 
 `show status` is intended to be polled while `run` is active. The status file is written before each phase starts, so a long `implement` or `review` step still exposes the current phase, step number, execution root, and worktree mode.
 
@@ -83,9 +85,11 @@ Runtime-generated state is limited to:
 
 Managed worktrees are retained for inspection after a run, then cleaned up at the start of the next `orxtr2 run` before reuse. The policy and fallback reason are written into `.orxtr2/current/worktree.json` and surfaced by `doctor` / `show status`.
 
+Provider diagnostics now carry an explicit next step in both text and JSON. `doctor --json` includes `provider_health[].next_action`, so downstream tooling can show a direct fix for auth, capability, repo-check, and structured-output failures.
+
 ## Request And Routing Notes
 
-Request normalization accepts both sectioned Markdown and plain-text labels such as `Goal:`, `Tasks:`, `Done when:`, `Constraints:`, `Forbidden actions:`, and `Allowed assumptions:`. Numbered lists, inline labels, and short paragraph lists are merged into the normalized request detail. `Done when:` and constraint paragraphs are split into sentence-level items when that is clearer, while obviously vague completion text falls back to the compiler pass.
+Request normalization accepts both sectioned Markdown and plain-text labels such as `Goal:`, `Tasks:`, `Done when:`, `Constraints:`, `Forbidden actions:`, and `Allowed assumptions:`. Numbered lists, mixed paragraph-plus-bullet sections, inline labels, and short paragraph lists are merged into the normalized request detail. `Done when:` and constraint paragraphs are split into sentence-level items when that is clearer, while obviously vague completion text falls back to the compiler pass unless a more concrete sibling item is present.
 
 Routing is deterministic on the happy path:
 
@@ -94,7 +98,7 @@ Routing is deterministic on the happy path:
 - acceptance success finishes the run
 - acceptance failure retries from `implement` only while implement budget remains
 
-The router model is reserved for exception handling, primarily acceptance failures or cases where the deterministic policy cannot explain the next step.
+The router model is reserved for exception handling, primarily acceptance failures or cases where the deterministic policy cannot explain the next step. Router decisions record whether they came from `deterministic`, `model_exception`, `acceptance_exception`, or `fallback_exception`.
 
 ## Verification
 
@@ -111,7 +115,7 @@ Optional real codex smoke path with a lightweight model:
 ORXTR2_E2E_CODEX=1 go test ./internal/app -run TestE2ECodexMiniFlow -count=1
 ```
 
-That smoke test is opt-in, requires working codex credentials, and forces `gpt-5.4-mini` for compiler, router, and agent phases. It verifies final `task_state`, a concrete file change, the acceptance artifact contents, and the JSON status/router surfaces.
+That smoke test is opt-in, requires working codex credentials, and forces `gpt-5.4-mini` for compiler, router, and agent phases. It runs with `--worktree off` in a temp repo, can be launched from a subdirectory, and verifies final `task_state`, the router terminal decision, a concrete file change, acceptance verification scope, and the JSON status/router surfaces.
 
 The default Go acceptance heuristic is intentionally small but less `orxtr2`-specific now:
 

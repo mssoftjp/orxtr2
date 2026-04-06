@@ -344,11 +344,12 @@ func TestShowRouterJSONReadsLatestDecision(t *testing.T) {
 		t.Fatalf("EnsureRunDirs: %v", err)
 	}
 	if err := l.WriteJSON(l.LatestRouterPath, map[string]any{
-		"decision":   "continue",
-		"next_phase": "implement",
-		"reason":     "standard phase progression",
-		"source":     "deterministic",
-		"questions":  []string{},
+		"decision":    "continue",
+		"next_phase":  "implement",
+		"reason":      "standard phase progression",
+		"reason_code": "deterministic_next_phase",
+		"source":      "deterministic",
+		"questions":   []string{},
 	}); err != nil {
 		t.Fatalf("WriteJSON: %v", err)
 	}
@@ -361,17 +362,77 @@ func TestShowRouterJSONReadsLatestDecision(t *testing.T) {
 		Version int    `json:"version"`
 		Path    string `json:"path"`
 		Router  struct {
-			Present   bool   `json:"present"`
-			Decision  string `json:"decision"`
-			NextPhase string `json:"next_phase"`
-			Source    string `json:"source"`
-			Path      string `json:"path"`
+			Present    bool   `json:"present"`
+			Decision   string `json:"decision"`
+			NextPhase  string `json:"next_phase"`
+			ReasonCode string `json:"reason_code"`
+			Source     string `json:"source"`
+			Policy     string `json:"policy"`
+			Path       string `json:"path"`
 		} `json:"router"`
 	}
 	if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
 		t.Fatalf("Unmarshal: %v\n%s", err, stdout.String())
 	}
-	if report.Version != 1 || report.Path == "" || !report.Router.Present || report.Router.Path == "" || report.Router.Decision != "continue" || report.Router.NextPhase != "implement" || report.Router.Source != "deterministic" {
+	if report.Version != 1 || report.Path == "" || !report.Router.Present || report.Router.Path == "" || report.Router.Decision != "continue" || report.Router.NextPhase != "implement" || report.Router.Source != "deterministic" || report.Router.Policy != "deterministic" || report.Router.ReasonCode != "deterministic_next_phase" {
 		t.Fatalf("router = %+v", report.Router)
+	}
+}
+
+func TestShowStatusJSONKeepsStableCurrentRunShapeAcrossStates(t *testing.T) {
+	root := t.TempDir()
+	oldwd, _ := os.Getwd()
+	t.Cleanup(func() { _ = os.Chdir(oldwd) })
+	if err := os.Chdir(root); err != nil {
+		t.Fatalf("Chdir: %v", err)
+	}
+	l := layout.New(root)
+	if err := l.EnsureRunDirs(); err != nil {
+		t.Fatalf("EnsureRunDirs: %v", err)
+	}
+	cases := []phase.Status{
+		{RunState: "running", TaskState: "", CurrentPhase: "implement", PhaseIndex: 2, TotalPhases: 4, StartedAt: "2026-04-06T09:00:00Z", UpdatedAt: "2026-04-06T09:01:00Z", PhaseRuns: map[string]int{"implement": 1}},
+		{RunState: "finished", TaskState: "retryable_error", CurrentPhase: "acceptance", PhaseIndex: 4, TotalPhases: 4, StartedAt: "2026-04-06T09:00:00Z", UpdatedAt: "2026-04-06T09:02:00Z", FinishedAt: "2026-04-06T09:02:00Z", CompletedPhases: []string{"plan", "implement", "review"}},
+		{RunState: "finished", TaskState: "done", CurrentPhase: "acceptance", PhaseIndex: 4, TotalPhases: 4, StartedAt: "2026-04-06T09:00:00Z", UpdatedAt: "2026-04-06T09:03:00Z", FinishedAt: "2026-04-06T09:03:00Z", CompletedPhases: []string{"plan", "implement", "review", "acceptance"}},
+	}
+	for _, status := range cases {
+		if err := l.WriteJSON(l.StatusPath, status); err != nil {
+			t.Fatalf("WriteJSON: %v", err)
+		}
+		var stdout bytes.Buffer
+		var stderr bytes.Buffer
+		if code := (App{}).runShow([]string{"status", "--json"}, &stdout, &stderr); code != 0 {
+			t.Fatalf("show status exit = %d stderr=%s", code, stderr.String())
+		}
+		var report struct {
+			CurrentRun struct {
+				Present         bool           `json:"present"`
+				RunState        string         `json:"run_state"`
+				TaskState       string         `json:"task_state"`
+				StartedAt       string         `json:"started_at"`
+				UpdatedAt       string         `json:"updated_at"`
+				FinishedAt      string         `json:"finished_at"`
+				LastPhaseDir    string         `json:"last_phase_dir"`
+				LastResultPath  string         `json:"last_result_path"`
+				LastRouterPath  string         `json:"last_router_path"`
+				PhaseRuns       map[string]int `json:"phase_runs"`
+				CompletedPhases []string       `json:"completed_phases"`
+				Warnings        []string       `json:"warnings"`
+			} `json:"current_run"`
+			Backup struct {
+				Path              string `json:"path"`
+				NextPath          string `json:"next_path"`
+				ReplacementPolicy string `json:"replacement_policy"`
+			} `json:"backup"`
+		}
+		if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+			t.Fatalf("Unmarshal: %v\n%s", err, stdout.String())
+		}
+		if !report.CurrentRun.Present || report.CurrentRun.RunState != status.RunState || report.CurrentRun.StartedAt == "" || report.CurrentRun.UpdatedAt == "" || report.CurrentRun.PhaseRuns == nil || report.CurrentRun.CompletedPhases == nil || report.CurrentRun.Warnings == nil {
+			t.Fatalf("current run = %+v", report.CurrentRun)
+		}
+		if report.Backup.Path == "" || report.Backup.NextPath == "" || report.Backup.ReplacementPolicy == "" {
+			t.Fatalf("backup = %+v", report.Backup)
+		}
 	}
 }

@@ -223,6 +223,9 @@ exit 1
 	if !strings.Contains(HumanStatus(StatusFromError(diag)), "repository check failed") {
 		t.Fatalf("human status = %q", HumanStatus(StatusFromError(diag)))
 	}
+	if got := StatusFromError(diag).NextAction; !strings.Contains(got, "git repository") {
+		t.Fatalf("next action = %q", got)
+	}
 }
 
 func TestCLIBrokerRunClassifiesMissingStructuredOutput(t *testing.T) {
@@ -248,6 +251,9 @@ exit 0
 	}
 	if diag.Kind != DiagnosticStructuredOutput {
 		t.Fatalf("kind = %q", diag.Kind)
+	}
+	if got := StatusFromError(diag).NextAction; !strings.Contains(got, "--output-schema") {
+		t.Fatalf("next action = %q", got)
 	}
 }
 

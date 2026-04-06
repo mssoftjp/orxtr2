@@ -24,6 +24,7 @@ func TestE2ECodexMiniFlow(t *testing.T) {
 	root := t.TempDir()
 	writeTestFile(t, filepath.Join(root, "go.mod"), "module example.com/orxtr2e2e\n\ngo 1.26.0\n")
 	writeTestFile(t, filepath.Join(root, "smoke_test.go"), "package smoke\nimport \"testing\"\nfunc TestSmoke(t *testing.T) {}\n")
+	writeTestFile(t, filepath.Join(root, "pkg", "feature", "README.md"), "subdir smoke root\n")
 
 	cfg := config.Default(root)
 	cfg.Compiler.Model = "gpt-5.4-mini"
@@ -52,7 +53,8 @@ func TestE2ECodexMiniFlow(t *testing.T) {
 
 	oldwd, _ := os.Getwd()
 	t.Cleanup(func() { _ = os.Chdir(oldwd) })
-	if err := os.Chdir(root); err != nil {
+	subdir := filepath.Join(root, "pkg", "feature")
+	if err := os.Chdir(subdir); err != nil {
 		t.Fatalf("Chdir: %v", err)
 	}
 
@@ -101,15 +103,21 @@ func TestE2ECodexMiniFlow(t *testing.T) {
 		t.Fatalf("show status exit = %d stdout=%s stderr=%s", exit, stdout.String(), stderr.String())
 	}
 	var statusReport struct {
-		CurrentRun struct {
-			Present   bool   `json:"present"`
-			TaskState string `json:"task_state"`
+		ExecutionRoot string `json:"execution_root"`
+		CurrentRun    struct {
+			Present        bool   `json:"present"`
+			TaskState      string `json:"task_state"`
+			ExecutionRoot  string `json:"execution_root"`
+			LastResultPath string `json:"last_result_path"`
 		} `json:"current_run"`
+		Backup struct {
+			NextPath string `json:"next_path"`
+		} `json:"backup"`
 	}
 	if err := json.Unmarshal(stdout.Bytes(), &statusReport); err != nil {
 		t.Fatalf("Unmarshal(show status): %v\n%s", err, stdout.String())
 	}
-	if !statusReport.CurrentRun.Present || statusReport.CurrentRun.TaskState != "done" {
+	if !statusReport.CurrentRun.Present || statusReport.CurrentRun.TaskState != "done" || statusReport.ExecutionRoot != subdir || statusReport.CurrentRun.ExecutionRoot != subdir || statusReport.CurrentRun.LastResultPath == "" || statusReport.Backup.NextPath == "" {
 		t.Fatalf("show status json missing done current run:\n%s", stdout.String())
 	}
 	stdout.Reset()
@@ -119,14 +127,16 @@ func TestE2ECodexMiniFlow(t *testing.T) {
 	}
 	var routerReport struct {
 		Router struct {
-			Present  bool   `json:"present"`
-			Decision string `json:"decision"`
+			Present    bool   `json:"present"`
+			Decision   string `json:"decision"`
+			ReasonCode string `json:"reason_code"`
+			Policy     string `json:"policy"`
 		} `json:"router"`
 	}
 	if err := json.Unmarshal(stdout.Bytes(), &routerReport); err != nil {
 		t.Fatalf("Unmarshal(show router): %v\n%s", err, stdout.String())
 	}
-	if !routerReport.Router.Present || routerReport.Router.Decision != "done" {
+	if !routerReport.Router.Present || routerReport.Router.Decision != "done" || routerReport.Router.ReasonCode == "" || routerReport.Router.Policy == "" {
 		t.Fatalf("show router json missing done decision:\n%s", stdout.String())
 	}
 	if _, err := os.Stat(filepath.Join(root, "IMPLEMENTED_BY_ORXTR2.txt")); err != nil {

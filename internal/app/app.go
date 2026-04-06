@@ -121,6 +121,9 @@ func (a App) runDoctor(ctx context.Context, args []string, stdout, stderr io.Wri
 	fmt.Fprintf(stdout, "config_sample: %s\n", report.ConfigSamplePath)
 	for _, health := range report.ProviderHealth {
 		fmt.Fprintf(stdout, "provider[%s]: %s\n", health.Provider, provider.HumanStatus(health))
+		if !health.OK && strings.TrimSpace(health.NextAction) != "" {
+			fmt.Fprintf(stdout, "provider[%s]_next_action: %s\n", health.Provider, health.NextAction)
+		}
 	}
 	fmt.Fprintf(stdout, "flow: %s\n", strings.Join(report.Flow, " -> "))
 	if !report.CurrentRun.Present {
@@ -130,6 +133,7 @@ func (a App) runDoctor(ctx context.Context, args []string, stdout, stderr io.Wri
 	}
 	fmt.Fprintf(stdout, "worktree: %s\n", worktreeSummary(report.Worktree))
 	fmt.Fprintf(stdout, "backup: %s\n", report.Backup.Summary)
+	fmt.Fprintf(stdout, "backup_next: %s\n", report.Backup.NextPath)
 	if len(report.Acceptance.Commands) == 0 {
 		fmt.Fprintln(stdout, "acceptance: none")
 	} else {
@@ -250,6 +254,7 @@ func (a App) runShow(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "phase: %s (%d/%d)\n", firstOrNone(report.CurrentRun.CurrentPhase), report.CurrentRun.PhaseIndex, report.CurrentRun.TotalPhases)
 		fmt.Fprintf(stdout, "worktree: %s\n", worktreeSummary(report.Worktree))
 		fmt.Fprintf(stdout, "backup: %s\n", report.Backup.Summary)
+		fmt.Fprintf(stdout, "backup_next: %s\n", report.Backup.NextPath)
 		fmt.Fprintf(stdout, "updated_at: %s\n", firstOrNone(report.CurrentRun.UpdatedAt))
 		fmt.Fprintf(stdout, "summary: %s\n", firstOrNone(report.CurrentRun.Summary))
 		return 0
@@ -280,6 +285,7 @@ func (a App) runShow(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "decision: %s\n", decision.Decision)
 		fmt.Fprintf(stdout, "next_phase: %s\n", firstOrNone(decision.NextPhase))
 		fmt.Fprintf(stdout, "source: %s\n", firstOrNone(decision.Source))
+		fmt.Fprintf(stdout, "policy: %s\n", firstOrNone(routerPolicy(*decision)))
 		fmt.Fprintf(stdout, "reason: %s\n", firstOrNone(decision.Reason))
 		if len(decision.Questions) > 0 {
 			fmt.Fprintf(stdout, "questions: %s\n", strings.Join(decision.Questions, " | "))
@@ -452,27 +458,36 @@ type configSourceView struct {
 }
 
 type currentRunView struct {
-	Present       bool     `json:"present"`
-	StatusPath    string   `json:"status_path"`
-	RunState      string   `json:"run_state"`
-	TaskState     string   `json:"task_state"`
-	CurrentPhase  string   `json:"current_phase"`
-	PhaseIndex    int      `json:"phase_index"`
-	TotalPhases   int      `json:"total_phases"`
-	ExecutionRoot string   `json:"execution_root"`
-	UpdatedAt     string   `json:"updated_at"`
-	Summary       string   `json:"summary"`
-	Warnings      []string `json:"warnings"`
+	Present         bool           `json:"present"`
+	StatusPath      string         `json:"status_path"`
+	RunState        string         `json:"run_state"`
+	TaskState       string         `json:"task_state"`
+	CurrentPhase    string         `json:"current_phase"`
+	PhaseIndex      int            `json:"phase_index"`
+	TotalPhases     int            `json:"total_phases"`
+	ExecutionRoot   string         `json:"execution_root"`
+	StartedAt       string         `json:"started_at"`
+	UpdatedAt       string         `json:"updated_at"`
+	FinishedAt      string         `json:"finished_at"`
+	LastPhaseDir    string         `json:"last_phase_dir"`
+	LastResultPath  string         `json:"last_result_path"`
+	LastRouterPath  string         `json:"last_router_path"`
+	Summary         string         `json:"summary"`
+	Warnings        []string       `json:"warnings"`
+	PhaseRuns       map[string]int `json:"phase_runs"`
+	CompletedPhases []string       `json:"completed_phases"`
 }
 
 type routerView struct {
-	Present   bool     `json:"present"`
-	Path      string   `json:"path"`
-	Decision  string   `json:"decision"`
-	NextPhase string   `json:"next_phase"`
-	Reason    string   `json:"reason"`
-	Questions []string `json:"questions"`
-	Source    string   `json:"source"`
+	Present    bool     `json:"present"`
+	Path       string   `json:"path"`
+	Decision   string   `json:"decision"`
+	NextPhase  string   `json:"next_phase"`
+	Reason     string   `json:"reason"`
+	ReasonCode string   `json:"reason_code"`
+	Questions  []string `json:"questions"`
+	Source     string   `json:"source"`
+	Policy     string   `json:"policy"`
 }
 
 type doctorReport struct {
@@ -605,7 +620,7 @@ func worktreeSummary(info phaseWorktreeInfo) string {
 }
 
 func newCurrentRunView(path string, status *phase.Status) currentRunView {
-	view := currentRunView{Present: status != nil, StatusPath: path, Warnings: []string{}}
+	view := currentRunView{Present: status != nil, StatusPath: path, Warnings: []string{}, PhaseRuns: map[string]int{}, CompletedPhases: []string{}}
 	if status == nil {
 		return view
 	}
@@ -615,9 +630,18 @@ func newCurrentRunView(path string, status *phase.Status) currentRunView {
 	view.PhaseIndex = status.PhaseIndex
 	view.TotalPhases = status.TotalPhases
 	view.ExecutionRoot = status.ExecutionRoot
+	view.StartedAt = status.StartedAt
 	view.UpdatedAt = status.UpdatedAt
+	view.FinishedAt = status.FinishedAt
+	view.LastPhaseDir = status.LastPhaseDir
+	view.LastResultPath = status.LastResultPath
+	view.LastRouterPath = status.LastRouterPath
 	view.Summary = status.Summary
 	view.Warnings = append(view.Warnings, status.Warnings...)
+	for name, runs := range status.PhaseRuns {
+		view.PhaseRuns[name] = runs
+	}
+	view.CompletedPhases = append(view.CompletedPhases, status.CompletedPhases...)
 	return view
 }
 
@@ -629,9 +653,26 @@ func newRouterView(path string, decision *router.Decision) routerView {
 	view.Decision = decision.Decision
 	view.NextPhase = decision.NextPhase
 	view.Reason = decision.Reason
+	view.ReasonCode = decision.ReasonCode
 	view.Questions = append(view.Questions, decision.Questions...)
 	view.Source = decision.Source
+	view.Policy = routerPolicy(*decision)
 	return view
+}
+
+func routerPolicy(decision router.Decision) string {
+	switch {
+	case decision.Source == "deterministic":
+		return "deterministic"
+	case decision.Source == "router":
+		return "model_exception"
+	case strings.HasPrefix(decision.ReasonCode, "acceptance_"):
+		return "acceptance_exception"
+	case decision.Source == "fallback":
+		return "fallback_exception"
+	default:
+		return firstOrNone(decision.Source)
+	}
 }
 
 func errString(err error) string {

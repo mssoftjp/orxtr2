@@ -220,6 +220,9 @@ func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) 
 				}
 			}
 		}
+		if acceptanceFailed && decision.Decision == "continue" && decision.NextPhase == "implement" {
+			status.Warnings = append(status.Warnings, "acceptance failed; inspect the latest acceptance artifact before the implement retry")
+		}
 		routePath := activeLayout.RouterDecisionPath(step)
 		if err := activeLayout.WriteJSON(routePath, decision); err != nil {
 			return FinalResult{}, r.failRun(activeLayout, &status, "retryable_error", err)
@@ -270,7 +273,7 @@ func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) 
 
 func (r Runtime) runPhase(ctx context.Context, phaseCfg config.PhaseConfig, executionRoot, phaseDir, prompt string, cfg config.Config) (FinalResult, []string, error) {
 	if phaseCfg.Kind == "command" {
-		return runAcceptance(ctx, executionRoot, phaseDir, phaseCfg.OutputFile, cfg.Acceptance.Commands)
+		return runAcceptance(ctx, executionRoot, phaseDir, phaseCfg.OutputFile, cfg.Acceptance.Commands, cfg.Acceptance.Heuristic)
 	}
 	raw, err := r.Broker.Run(ctx, model.Call{
 		Provider:        phaseCfg.Provider,
@@ -318,7 +321,7 @@ func (r Runtime) decideNext(ctx context.Context, routerModel config.ModelConfig,
 	})
 }
 
-func runAcceptance(ctx context.Context, executionRoot, phaseDir, outputFile string, commands []string) (FinalResult, []string, error) {
+func runAcceptance(ctx context.Context, executionRoot, phaseDir, outputFile string, commands []string, heuristic string) (FinalResult, []string, error) {
 	results := make([]acceptanceCommandResult, 0, len(commands))
 	taskState := "done"
 	for _, command := range commands {
@@ -337,7 +340,7 @@ func runAcceptance(ctx context.Context, executionRoot, phaseDir, outputFile stri
 		}
 	}
 	summary := acceptanceSummary(taskState, executionRoot, results)
-	body := acceptanceArtifactBody(taskState, executionRoot, results)
+	body := acceptanceArtifactBody(taskState, executionRoot, heuristic, results)
 	artifactPath := filepath.Join(phaseDir, filepath.Base(outputFile))
 	if err := os.WriteFile(artifactPath, []byte(body+"\n"), 0o644); err != nil {
 		return FinalResult{}, nil, err
@@ -373,9 +376,13 @@ func acceptanceSummary(taskState, executionRoot string, results []acceptanceComm
 	return fmt.Sprintf("Acceptance failed in %s: %d/%d verification commands succeeded.", executionRoot, passed, len(results))
 }
 
-func acceptanceArtifactBody(taskState, executionRoot string, results []acceptanceCommandResult) string {
+func acceptanceArtifactBody(taskState, executionRoot, heuristic string, results []acceptanceCommandResult) string {
 	var lines []string
 	lines = append(lines, "# Acceptance", "", "## Summary", acceptanceSummary(taskState, executionRoot, results), "", "## Verification Scope", fmt.Sprintf("- execution_root: `%s`", executionRoot))
+	if strings.TrimSpace(heuristic) != "" {
+		lines = append(lines, fmt.Sprintf("- heuristic: %s", heuristic))
+	}
+	lines = append(lines, fmt.Sprintf("- command_count: `%d`", len(results)))
 	if len(results) == 0 {
 		lines = append(lines, "", "## Residual Constraints", "- No acceptance commands were configured, so this run has no automatic verification transcript.")
 		return strings.TrimSpace(strings.Join(lines, "\n"))

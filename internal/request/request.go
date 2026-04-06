@@ -179,15 +179,8 @@ func bullets(section string) []string {
 	lines := strings.Split(section, "\n")
 	var out []string
 	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		switch {
-		case strings.HasPrefix(trimmed, "- "):
-			out = append(out, strings.TrimSpace(trimmed[2:]))
-		case strings.HasPrefix(trimmed, "* "):
-			out = append(out, strings.TrimSpace(trimmed[2:]))
-		case regexp.MustCompile(`^\d+\.\s+`).MatchString(trimmed):
-			parts := regexp.MustCompile(`^\d+\.\s+`).ReplaceAllString(trimmed, "")
-			out = append(out, strings.TrimSpace(parts))
+		if item, ok := bulletItem(line); ok {
+			out = append(out, item)
 		}
 	}
 	return trimNonEmpty(out)
@@ -198,10 +191,10 @@ func sectionItems(sections map[string]string, key string) []string {
 }
 
 func normalizedSectionItems(key, section string) []string {
-	if items := bullets(section); len(items) > 0 {
+	if items := compactLines(section); len(items) > 1 && len(bullets(section)) == 0 {
 		return items
 	}
-	if items := compactLines(section); len(items) > 1 {
+	if items := mixedSectionItems(section); len(items) > 0 {
 		return items
 	}
 	switch key {
@@ -217,6 +210,9 @@ func normalizedSectionItems(key, section string) []string {
 func doneWhenItems(section string) []string {
 	items := normalizedSectionItems("done_when", section)
 	if len(items) > 1 {
+		if concrete := concreteDoneWhen(items); len(concrete) > 0 {
+			return concrete
+		}
 		return items
 	}
 	candidate := firstNonEmpty(items...)
@@ -232,13 +228,23 @@ func parseArtifacts(raw string) []ProvidedArtifact {
 	var out []ProvidedArtifact
 	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
-		if !strings.HasPrefix(trimmed, "### ") {
-			continue
+		switch {
+		case strings.HasPrefix(trimmed, "### "):
+			name := strings.TrimSpace(strings.TrimPrefix(trimmed, "### "))
+			out = append(out, ProvidedArtifact{Name: name, Summary: "provided by request"})
+		case strings.HasPrefix(trimmed, "- "), strings.HasPrefix(trimmed, "* "):
+			item := strings.TrimSpace(trimmed[2:])
+			name, summary := artifactParts(item)
+			if name != "" {
+				out = append(out, ProvidedArtifact{Name: name, Summary: summary})
+			}
+		default:
+			if name, summary := artifactParts(trimmed); name != "" {
+				out = append(out, ProvidedArtifact{Name: name, Summary: summary})
+			}
 		}
-		name := strings.TrimSpace(strings.TrimPrefix(trimmed, "### "))
-		out = append(out, ProvidedArtifact{Name: name, Summary: "provided by request"})
 	}
-	return out
+	return dedupeArtifacts(out)
 }
 
 func firstLine(s string) string {
@@ -287,6 +293,61 @@ func compactLines(section string) []string {
 		out = append(out, line)
 	}
 	return trimNonEmpty(out)
+}
+
+func mixedSectionItems(section string) []string {
+	lines := strings.Split(section, "\n")
+	var out []string
+	var paragraph []string
+	flushParagraph := func() {
+		if len(paragraph) == 0 {
+			return
+		}
+		text := normalizeWhitespace(strings.Join(paragraph, " "))
+		if text != "" && !strings.HasPrefix(text, "#") {
+			out = append(out, text)
+		}
+		paragraph = nil
+	}
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			flushParagraph()
+			continue
+		}
+		if strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if item, ok := bulletItem(trimmed); ok {
+			flushParagraph()
+			out = append(out, item)
+			continue
+		}
+		paragraph = append(paragraph, trimmed)
+	}
+	flushParagraph()
+	if len(out) > 1 {
+		return trimNonEmpty(out)
+	}
+	if len(out) == 1 {
+		return trimNonEmpty(splitSentences(out))
+	}
+	return nil
+}
+
+func bulletItem(line string) (string, bool) {
+	trimmed := strings.TrimSpace(line)
+	switch {
+	case strings.HasPrefix(trimmed, "- "):
+		return strings.TrimSpace(trimmed[2:]), true
+	case strings.HasPrefix(trimmed, "* "):
+		return strings.TrimSpace(trimmed[2:]), true
+	case regexp.MustCompile(`^\d+\.\s+`).MatchString(trimmed):
+		parts := regexp.MustCompile(`^\d+\.\s+`).ReplaceAllString(trimmed, "")
+		return strings.TrimSpace(parts), true
+	default:
+		return "", false
+	}
 }
 
 func trimNonEmpty(items []string) []string {
@@ -430,11 +491,29 @@ func splitSentences(items []string) []string {
 }
 
 func shouldEscalateAmbiguousDoneWhen(value string) bool {
-	value = strings.ToLower(normalizeWhitespace(value))
-	if value == "" {
+	normalized := strings.ToLower(normalizeWhitespace(value))
+	if normalized == "" {
 		return false
 	}
-	return value == "done" || value == "complete" || value == "looks good" || value == "finished" || value == "works"
+	for _, phrase := range []string{
+		"done",
+		"complete",
+		"completed",
+		"looks good",
+		"finished",
+		"works",
+		"works well",
+		"good enough",
+		"ready",
+		"usable",
+		"stable",
+		"practical",
+	} {
+		if normalized == phrase {
+			return true
+		}
+	}
+	return len(strings.Fields(normalized)) <= 6 && strings.Contains(normalized, "good")
 }
 
 func prefixItems(items []string, prefix string) []string {
@@ -453,6 +532,56 @@ func dedupeTrimmed(items []string) []string {
 			continue
 		}
 		seen[item] = struct{}{}
+		out = append(out, item)
+	}
+	return out
+}
+
+func artifactParts(line string) (string, string) {
+	line = strings.TrimSpace(line)
+	if line == "" {
+		return "", ""
+	}
+	for _, sep := range []string{":", " - "} {
+		if before, after, ok := strings.Cut(line, sep); ok {
+			name := strings.TrimSpace(before)
+			summary := strings.TrimSpace(after)
+			if strings.Contains(name, ".") {
+				return name, firstNonEmpty(summary, "provided by request")
+			}
+		}
+	}
+	if strings.Contains(line, ".") && !strings.Contains(line, " ") {
+		return line, "provided by request"
+	}
+	return "", ""
+}
+
+func dedupeArtifacts(items []ProvidedArtifact) []ProvidedArtifact {
+	seen := map[string]struct{}{}
+	var out []ProvidedArtifact
+	for _, item := range items {
+		name := strings.TrimSpace(item.Name)
+		if name == "" {
+			continue
+		}
+		if _, ok := seen[name]; ok {
+			continue
+		}
+		seen[name] = struct{}{}
+		item.Name = name
+		item.Summary = firstNonEmpty(item.Summary, "provided by request")
+		out = append(out, item)
+	}
+	return out
+}
+
+func concreteDoneWhen(items []string) []string {
+	var out []string
+	for _, item := range trimNonEmpty(items) {
+		if shouldEscalateAmbiguousDoneWhen(item) {
+			continue
+		}
 		out = append(out, item)
 	}
 	return out

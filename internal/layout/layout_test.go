@@ -67,7 +67,7 @@ func TestPrepareNextAndPromote(t *testing.T) {
 	if !backup.Exists || backup.Path == "" {
 		t.Fatalf("backup = %+v", backup)
 	}
-	if backup.Summary == "" || !containsAll(backup.Summary, "current.next", "promotion") {
+	if backup.Summary == "" || backup.ReplacementPolicy == "" || backup.NextPath == "" || !containsAll(backup.ReplacementPolicy, "current.next", "promotion") {
 		t.Fatalf("backup summary = %q", backup.Summary)
 	}
 }

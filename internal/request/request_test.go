@@ -127,3 +127,23 @@ func TestBuildFallsBackToCompilerForAmbiguousDoneWhen(t *testing.T) {
 		t.Fatalf("done_when = %#v", detail.DoneWhen)
 	}
 }
+
+func TestBuildKeepsMixedBulletsParagraphsAndArtifactBullets(t *testing.T) {
+	raw := "Mission: Tighten finishing quality.\n\nTasks:\nAdd stable JSON for doctor and show.\n- cover broken config\n- cover running and done\n\nDone when:\n- doctor --json has a stable schema\nlooks good\n- show status --json is machine-readable\n\nProvided Artifacts:\n- plan.md: prior execution plan\n- notes.txt\n"
+	detail, used, err := Build(context.Background(), raw, "inline", workspace.Info{Root: "/repo"}, config.Default("/repo").Phases, nil, "codex", nil)
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	if used {
+		t.Fatal("compiler should not be used")
+	}
+	if len(detail.Tasks) != 3 {
+		t.Fatalf("tasks = %#v", detail.Tasks)
+	}
+	if len(detail.DoneWhen) != 2 || detail.DoneWhen[0] != "doctor --json has a stable schema" || detail.DoneWhen[1] != "show status --json is machine-readable" {
+		t.Fatalf("done_when = %#v", detail.DoneWhen)
+	}
+	if len(detail.ProvidedArtifacts) != 2 || detail.ProvidedArtifacts[0].Summary != "prior execution plan" {
+		t.Fatalf("provided_artifacts = %#v", detail.ProvidedArtifacts)
+	}
+}

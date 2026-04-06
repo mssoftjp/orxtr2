@@ -12,11 +12,12 @@ import (
 )
 
 type Decision struct {
-	Decision  string   `json:"decision"`
-	NextPhase string   `json:"next_phase"`
-	Reason    string   `json:"reason"`
-	Questions []string `json:"questions"`
-	Source    string   `json:"source,omitempty"`
+	Decision   string   `json:"decision"`
+	NextPhase  string   `json:"next_phase"`
+	Reason     string   `json:"reason"`
+	ReasonCode string   `json:"reason_code,omitempty"`
+	Questions  []string `json:"questions"`
+	Source     string   `json:"source,omitempty"`
 }
 
 type Input struct {
@@ -88,34 +89,55 @@ func Fallback(lastPhase string, lastTaskState string, phases []config.PhaseConfi
 	switch {
 	case lastPhase == "acceptance" && acceptanceFailed:
 		if next, ok := nextRunnablePhase(phases, runs, "implement"); ok {
-			return Decision{Decision: "continue", NextPhase: next, Reason: "acceptance failed; rerun implement so the fix can be revised before review and acceptance", Source: "fallback"}
+			return Decision{
+				Decision:   "continue",
+				NextPhase:  next,
+				Reason:     "acceptance failed; rerun implement so the failing verification can be fixed before review and acceptance run again",
+				ReasonCode: "acceptance_retry",
+				Source:     "fallback",
+			}
 		}
-		return Decision{Decision: "blocked", Reason: "acceptance failed and the implement retry budget is exhausted", Source: "fallback"}
+		return Decision{
+			Decision:   "blocked",
+			Reason:     "acceptance failed and the implement retry budget is exhausted",
+			ReasonCode: "acceptance_retry_exhausted",
+			Source:     "fallback",
+		}
 	}
 	if decision, ok := Deterministic(lastPhase, lastTaskState, phases, runs); ok {
 		decision.Source = "deterministic"
 		return decision
 	}
-	return Decision{Decision: "blocked", Reason: "router fallback could not determine the next phase", Source: "fallback"}
+	return Decision{
+		Decision:   "blocked",
+		Reason:     "router fallback could not determine the next phase",
+		ReasonCode: "fallback_undetermined",
+		Source:     "fallback",
+	}
 }
 
 func Deterministic(lastPhase string, lastTaskState string, phases []config.PhaseConfig, runs map[string]int) (Decision, bool) {
 	switch lastTaskState {
 	case "needs_input":
-		return Decision{Decision: "needs_input", Reason: "the latest phase explicitly requested user input"}, true
+		return Decision{Decision: "needs_input", Reason: "the latest phase explicitly requested user input", ReasonCode: "terminal_needs_input"}, true
 	case "blocked":
-		return Decision{Decision: "blocked", Reason: "the latest phase blocked further progress"}, true
+		return Decision{Decision: "blocked", Reason: "the latest phase blocked further progress", ReasonCode: "terminal_blocked"}, true
 	case "retryable_error":
-		return Decision{Decision: "retryable_error", Reason: "the latest phase reported a retryable error"}, true
+		return Decision{Decision: "retryable_error", Reason: "the latest phase reported a retryable error", ReasonCode: "terminal_retryable_error"}, true
 	}
 	if lastTaskState != "done" {
 		return Decision{}, false
 	}
 	if lastPhase == "acceptance" {
-		return Decision{Decision: "done", Reason: "acceptance succeeded; finish the run"}, true
+		return Decision{Decision: "done", Reason: "acceptance succeeded; finish the run", ReasonCode: "acceptance_complete"}, true
 	}
 	if next, ok := nextPhaseInCatalog(lastPhase, phases, runs); ok {
-		return Decision{Decision: "continue", NextPhase: next, Reason: "continue with the next phase in the standard plan-implement-review-acceptance flow"}, true
+		return Decision{
+			Decision:   "continue",
+			NextPhase:  next,
+			Reason:     "continue with the next phase in the standard plan-implement-review-acceptance flow",
+			ReasonCode: "deterministic_next_phase",
+		}, true
 	}
 	return Decision{}, false
 }
@@ -180,4 +202,4 @@ func findPhase(phases []config.PhaseConfig, name string) (config.PhaseConfig, bo
 	return config.PhaseConfig{}, false
 }
 
-const decisionSchema = `{"type":"object","additionalProperties":false,"properties":{"decision":{"type":"string","enum":["continue","done","needs_input","blocked","retryable_error"]},"next_phase":{"type":"string"},"reason":{"type":"string"},"questions":{"type":"array","items":{"type":"string"}}},"required":["decision","next_phase","reason","questions"]}`
+const decisionSchema = `{"type":"object","additionalProperties":false,"properties":{"decision":{"type":"string","enum":["continue","done","needs_input","blocked","retryable_error"]},"next_phase":{"type":"string"},"reason":{"type":"string"},"reason_code":{"type":"string"},"questions":{"type":"array","items":{"type":"string"}}},"required":["decision","next_phase","reason","questions"]}`

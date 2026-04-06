@@ -8,9 +8,11 @@ import (
 )
 
 type BackupState struct {
-	Exists  bool   `json:"exists"`
-	Path    string `json:"path"`
-	Summary string `json:"summary"`
+	Exists            bool   `json:"exists"`
+	Path              string `json:"path"`
+	NextPath          string `json:"next_path"`
+	ReplacementPolicy string `json:"replacement_policy"`
+	Summary           string `json:"summary"`
 }
 
 type Layout struct {
@@ -73,15 +75,19 @@ func (l Layout) DescribeBackup() BackupState {
 	backup := l.Backup()
 	if _, err := os.Stat(backup.CurrentRoot); err == nil {
 		return BackupState{
-			Exists:  true,
-			Path:    backup.CurrentRoot,
-			Summary: "previous promoted run snapshot; current.next stages the next run and replaces this backup on the next successful promotion",
+			Exists:            true,
+			Path:              backup.CurrentRoot,
+			NextPath:          l.Next().CurrentRoot,
+			ReplacementPolicy: "current.next stages the next run and replaces current.bak on the next successful promotion",
+			Summary:           "previous promoted run snapshot retained until the next successful promotion",
 		}
 	}
 	return BackupState{
-		Exists:  false,
-		Path:    backup.CurrentRoot,
-		Summary: "no backup snapshot present",
+		Exists:            false,
+		Path:              backup.CurrentRoot,
+		NextPath:          l.Next().CurrentRoot,
+		ReplacementPolicy: "current.next stages the next run and creates current.bak during the next successful promotion",
+		Summary:           "no backup snapshot present",
 	}
 }
 

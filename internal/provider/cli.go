@@ -36,11 +36,12 @@ type DiagnosticError struct {
 }
 
 type Status struct {
-	Provider string `json:"provider"`
-	OK       bool   `json:"ok"`
-	Kind     string `json:"kind"`
-	Summary  string `json:"summary"`
-	Detail   string `json:"detail"`
+	Provider   string `json:"provider"`
+	OK         bool   `json:"ok"`
+	Kind       string `json:"kind"`
+	Summary    string `json:"summary"`
+	Detail     string `json:"detail"`
+	NextAction string `json:"next_action"`
 }
 
 func (e *DiagnosticError) Error() string {
@@ -65,6 +66,7 @@ func StatusFromError(err error) Status {
 	status := Status{OK: err == nil}
 	if err == nil {
 		status.Summary = "ready"
+		status.NextAction = "none"
 		return status
 	}
 	var diag *DiagnosticError
@@ -73,11 +75,13 @@ func StatusFromError(err error) Status {
 		status.Kind = string(diag.Kind)
 		status.Summary = diag.Summary
 		status.Detail = diag.Detail
+		status.NextAction = nextActionForKind(diag.Kind)
 		return status
 	}
 	status.Kind = string(DiagnosticInvocation)
 	status.Summary = "provider check failed"
 	status.Detail = err.Error()
+	status.NextAction = nextActionForKind(DiagnosticInvocation)
 	return status
 }
 
@@ -98,6 +102,23 @@ func HumanStatus(status Status) string {
 		return firstNonEmpty("structured output failed; confirm the codex CLI supports --output-schema/--output-last-message: "+status.Detail, status.Summary)
 	default:
 		return firstNonEmpty(status.Summary+": "+status.Detail, status.Detail, status.Summary, "provider check failed")
+	}
+}
+
+func nextActionForKind(kind DiagnosticKind) string {
+	switch kind {
+	case DiagnosticMissingBinary:
+		return "install the codex CLI and ensure it is on PATH"
+	case DiagnosticAuth:
+		return "run `codex login` and retry"
+	case DiagnosticCapability:
+		return "upgrade the codex CLI to a version that supports structured output flags"
+	case DiagnosticRepoCheck:
+		return "run inside a git repository or keep repo-check bypass enabled for this call"
+	case DiagnosticStructuredOutput:
+		return "verify the codex CLI supports --output-schema and --output-last-message"
+	default:
+		return "retry the provider command and inspect stderr details if it still fails"
 	}
 }
 

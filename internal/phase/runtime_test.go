@@ -385,6 +385,19 @@ func TestRuntimeRunRetriesFromImplementAfterAcceptanceFailure(t *testing.T) {
 	if decision.NextPhase != "implement" || decision.Source != "fallback" {
 		t.Fatalf("router decision = %+v", decision)
 	}
+	statusData, err := os.ReadFile(filepath.Join(root, ".orxtr2", "current", "status.json"))
+	if err != nil {
+		t.Fatalf("ReadFile(status): %v", err)
+	}
+	var status struct {
+		Warnings []string `json:"warnings"`
+	}
+	if err := json.Unmarshal(statusData, &status); err != nil {
+		t.Fatalf("Unmarshal(status): %v", err)
+	}
+	if len(status.Warnings) == 0 || !strings.Contains(strings.Join(status.Warnings, " "), "acceptance artifact") {
+		t.Fatalf("warnings = %#v", status.Warnings)
+	}
 }
 
 func TestRunAcceptanceUsesExecutionRoot(t *testing.T) {
@@ -397,7 +410,7 @@ func TestRunAcceptanceUsesExecutionRoot(t *testing.T) {
 	if err := os.MkdirAll(phaseDir, 0o755); err != nil {
 		t.Fatalf("MkdirAll: %v", err)
 	}
-	result, artifactPaths, err := runAcceptance(context.Background(), subdir, phaseDir, "acceptance.md", []string{"pwd"})
+	result, artifactPaths, err := runAcceptance(context.Background(), subdir, phaseDir, "acceptance.md", []string{"pwd"}, "run pwd in the execution root")
 	if err != nil {
 		t.Fatalf("runAcceptance: %v", err)
 	}
@@ -417,6 +430,8 @@ func TestRunAcceptanceUsesExecutionRoot(t *testing.T) {
 		"## Summary",
 		"## Verification Results",
 		"execution_root: `" + subdir + "`",
+		"heuristic: run pwd in the execution root",
+		"command_count: `1`",
 		"`pwd`",
 		"status: `pass`",
 	} {
@@ -432,7 +447,7 @@ func TestRunAcceptanceExplainsFailures(t *testing.T) {
 	if err := os.MkdirAll(phaseDir, 0o755); err != nil {
 		t.Fatalf("MkdirAll: %v", err)
 	}
-	result, artifactPaths, err := runAcceptance(context.Background(), root, phaseDir, "acceptance.md", []string{"echo ok", "printf 'broken\\n'; exit 2"})
+	result, artifactPaths, err := runAcceptance(context.Background(), root, phaseDir, "acceptance.md", []string{"echo ok", "printf 'broken\\n'; exit 2"}, "run the configured smoke commands")
 	if err != nil {
 		t.Fatalf("runAcceptance: %v", err)
 	}

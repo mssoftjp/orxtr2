@@ -19,7 +19,8 @@
     "commands": [
       "go test ./...",
       "go build ./cmd/orxtr2"
-    ]
+    ],
+    "heuristic": "Go workspace detected: prefer go test ./... and go build ./cmd/orxtr2 because cmd/orxtr2 is present."
   },
   "phases": [
     {
