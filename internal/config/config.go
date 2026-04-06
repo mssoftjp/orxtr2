@@ -23,16 +23,17 @@ type ModelConfig struct {
 }
 
 type PhaseConfig struct {
-	Name         string `json:"name"`
-	Kind         string `json:"kind"`
-	Mode         string `json:"mode"`
-	Provider     string `json:"provider,omitempty"`
-	Model        string `json:"model,omitempty"`
-	Effort       string `json:"effort,omitempty"`
-	Purpose      string `json:"purpose"`
-	Instructions string `json:"instructions"`
-	OutputFile   string `json:"output_file"`
-	MaxRuns      int    `json:"max_runs"`
+	Name         string       `json:"name"`
+	Kind         string       `json:"kind"`
+	Mode         string       `json:"mode"`
+	Provider     string       `json:"provider,omitempty"`
+	Model        string       `json:"model,omitempty"`
+	Effort       string       `json:"effort,omitempty"`
+	Fallback     *ModelConfig `json:"fallback,omitempty"`
+	Purpose      string       `json:"purpose"`
+	Instructions string       `json:"instructions"`
+	OutputFile   string       `json:"output_file"`
+	MaxRuns      int          `json:"max_runs"`
 }
 
 type WorktreeConfig struct {
@@ -89,9 +90,14 @@ func Default(workspaceRoot string) Config {
 
 func defaultPhases() []PhaseConfig {
 	return []PhaseConfig{
-		{Name: "plan", Kind: "agent", Mode: "inspect", Provider: "codex", Model: "gpt-5.4", Effort: "high", Purpose: "Shape the approach", Instructions: "Review the request, constraints, target files, and verification needs. Produce a concise execution plan.", OutputFile: "plan.md", MaxRuns: 1},
+		{Name: "plan1", Kind: "agent", Mode: "inspect", Provider: "claude", Model: "claude-opus-4-6", Effort: "high", Fallback: &ModelConfig{Provider: "codex", Model: "gpt-5.4", Effort: "high"}, Purpose: "Shape the initial approach", Instructions: "Review the request, constraints, target files, and verification needs. Produce an initial execution plan that matches the original requirement intent.", OutputFile: "plan1.md", MaxRuns: 1},
+		{Name: "plan2", Kind: "agent", Mode: "inspect", Provider: "codex", Model: "gpt-5.4", Effort: "high", Purpose: "Refine the executable plan", Instructions: "Refine the approach into an implementation-ready plan with explicit file targets, verification steps, and handoff expectations.", OutputFile: "plan2.md", MaxRuns: 1},
 		{Name: "implement", Kind: "agent", Mode: "mutate", Provider: "codex", Model: "gpt-5.4", Effort: "medium", Purpose: "Implement the change", Instructions: "Implement the requested behavior, update docs and tests as needed, and summarize the concrete changes.", OutputFile: "implement.md", MaxRuns: 3},
-		{Name: "review", Kind: "agent", Mode: "inspect", Provider: "codex", Model: "gpt-5.4-mini", Effort: "medium", Purpose: "Review the result", Instructions: "Review the current changes with a bug, regression, and missing-test focus. Keep it concise and actionable.", OutputFile: "review.md", MaxRuns: 2},
+		{Name: "check", Kind: "agent", Mode: "inspect", Provider: "codex", Model: "gpt-5.4-mini", Effort: "medium", Purpose: "Run a lightweight verification pass", Instructions: "Perform a lightweight verification pass, focusing on obvious defects, missing updates, and whether the change is ready for deeper review.", OutputFile: "check.md", MaxRuns: 2},
+		{Name: "review", Kind: "agent", Mode: "inspect", Provider: "claude", Model: "claude-opus-4-6", Effort: "high", Fallback: &ModelConfig{Provider: "codex", Model: "gpt-5.4", Effort: "high"}, Purpose: "Review the result", Instructions: "Review the current changes with a bug, regression, and missing-test focus. Keep it concise and actionable.", OutputFile: "review.md", MaxRuns: 2},
+		{Name: "fix", Kind: "agent", Mode: "mutate", Provider: "codex", Model: "gpt-5.4", Effort: "medium", Purpose: "Address review findings", Instructions: "Address issues found during check or review, update verification as needed, and summarize what changed.", OutputFile: "fix.md", MaxRuns: 2},
+		{Name: "review2", Kind: "agent", Mode: "inspect", Provider: "claude", Model: "claude-opus-4-6", Effort: "high", Fallback: &ModelConfig{Provider: "codex", Model: "gpt-5.4", Effort: "high"}, Purpose: "Confirm the fixes", Instructions: "Review the latest changes again with a strict bug, regression, and missing-test focus before acceptance.", OutputFile: "review2.md", MaxRuns: 2},
+		{Name: "fix2", Kind: "agent", Mode: "mutate", Provider: "codex", Model: "gpt-5.4", Effort: "medium", Purpose: "Address follow-up review findings", Instructions: "Apply any remaining corrections from the second review and summarize the final adjustments.", OutputFile: "fix2.md", MaxRuns: 2},
 		{Name: "acceptance", Kind: "command", Mode: "command", Purpose: "Run acceptance commands", Instructions: "Run the configured acceptance commands in the execution root.", OutputFile: "acceptance.md", MaxRuns: 2},
 	}
 }
@@ -255,6 +261,14 @@ func Validate(cfg Config) error {
 			if strings.TrimSpace(phase.Provider) == "" && strings.TrimSpace(cfg.DefaultProvider) == "" {
 				return fmt.Errorf("phase %q requires a provider", phase.Name)
 			}
+			if phase.Fallback != nil {
+				if strings.TrimSpace(phase.Fallback.Provider) == "" {
+					return fmt.Errorf("phase %q fallback.provider is required", phase.Name)
+				}
+				if strings.TrimSpace(phase.Fallback.Model) == "" {
+					return fmt.Errorf("phase %q fallback.model is required", phase.Name)
+				}
+			}
 		}
 		if strings.TrimSpace(phase.OutputFile) == "" {
 			return fmt.Errorf("phase %q output_file is required", phase.Name)
@@ -272,6 +286,9 @@ func ResolvePhases(cfg Config) []PhaseConfig {
 	for i := range phases {
 		if strings.TrimSpace(phases[i].Provider) == "" {
 			phases[i].Provider = cfg.DefaultProvider
+		}
+		if phases[i].Fallback != nil && strings.TrimSpace(phases[i].Fallback.Provider) == "" {
+			phases[i].Fallback.Provider = cfg.DefaultProvider
 		}
 	}
 	return phases

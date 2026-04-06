@@ -125,6 +125,17 @@ func (a App) runDoctor(ctx context.Context, args []string, stdout, stderr io.Wri
 			fmt.Fprintf(stdout, "provider[%s]_next_action: %s\n", health.Provider, health.NextAction)
 		}
 	}
+	for _, phaseProvider := range report.PhaseProviders {
+		line := fmt.Sprintf("phase[%s]: %s/%s/%s", phaseProvider.Phase, phaseProvider.Primary.Provider, phaseProvider.Primary.Model, phaseProvider.Primary.Effort)
+		if phaseProvider.Fallback != nil {
+			line += fmt.Sprintf(" fallback=%s/%s/%s", phaseProvider.Fallback.Provider, phaseProvider.Fallback.Model, phaseProvider.Fallback.Effort)
+		}
+		line += fmt.Sprintf(" selected=%s resolution=%s", firstOrNone(phaseProvider.SelectedProvider), phaseProvider.Resolution)
+		if strings.TrimSpace(phaseProvider.DiagnosticSummary) != "" {
+			line += " diagnostic=" + phaseProvider.DiagnosticSummary
+		}
+		fmt.Fprintln(stdout, line)
+	}
 	fmt.Fprintf(stdout, "flow: %s\n", strings.Join(report.Flow, " -> "))
 	if !report.CurrentRun.Present {
 		fmt.Fprintf(stdout, "current_run: none (%s)\n", report.CurrentRun.StatusPath)
@@ -177,6 +188,7 @@ func (a App) runRun(ctx context.Context, args []string, stdout, stderr io.Writer
 		for i := range cfg.Phases {
 			if cfg.Phases[i].Kind == "agent" {
 				cfg.Phases[i].Provider = *providerOverride
+				cfg.Phases[i].Fallback = nil
 			}
 		}
 	}
@@ -252,6 +264,9 @@ func (a App) runShow(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "state: %s\n", report.CurrentRun.RunState)
 		fmt.Fprintf(stdout, "task_state: %s\n", firstOrNone(report.CurrentRun.TaskState))
 		fmt.Fprintf(stdout, "phase: %s (%d/%d)\n", firstOrNone(report.CurrentRun.CurrentPhase), report.CurrentRun.PhaseIndex, report.CurrentRun.TotalPhases)
+		if len(report.CurrentRun.PhaseRuns) > 0 {
+			fmt.Fprintf(stdout, "phase_runs: %s\n", formatPhaseRuns(report.CurrentRun.PhaseRuns))
+		}
 		fmt.Fprintf(stdout, "worktree: %s\n", worktreeSummary(report.Worktree))
 		fmt.Fprintf(stdout, "backup: %s\n", report.Backup.Summary)
 		fmt.Fprintf(stdout, "backup_next: %s\n", report.Backup.NextPath)
@@ -379,6 +394,9 @@ func additionalProviders(cfg config.Config, phases []config.PhaseConfig) []strin
 			continue
 		}
 		seen[phase.Provider] = struct{}{}
+		if phase.Fallback != nil {
+			seen[phase.Fallback.Provider] = struct{}{}
+		}
 	}
 	for providerName := range seen {
 		if providerName == cfg.DefaultProvider || strings.TrimSpace(providerName) == "" {
@@ -500,6 +518,7 @@ type doctorReport struct {
 	GitRepo          bool                    `json:"git_repo"`
 	Flow             []string                `json:"flow"`
 	ProviderHealth   []provider.Status       `json:"provider_health"`
+	PhaseProviders   []phaseProviderView     `json:"phase_providers"`
 	CurrentRun       currentRunView          `json:"current_run"`
 	Worktree         phaseWorktreeInfo       `json:"worktree"`
 	Backup           layout.BackupState      `json:"backup"`
@@ -516,6 +535,16 @@ type statusReport struct {
 	CurrentRun    currentRunView     `json:"current_run"`
 	Worktree      phaseWorktreeInfo  `json:"worktree"`
 	Backup        layout.BackupState `json:"backup"`
+}
+
+type phaseProviderView struct {
+	Phase             string              `json:"phase"`
+	Kind              string              `json:"kind"`
+	Primary           config.ModelConfig  `json:"primary"`
+	Fallback          *config.ModelConfig `json:"fallback,omitempty"`
+	SelectedProvider  string              `json:"selected_provider"`
+	Resolution        string              `json:"resolution"`
+	DiagnosticSummary string              `json:"diagnostic_summary,omitempty"`
 }
 
 type routerReport struct {
@@ -535,6 +564,7 @@ func (a App) doctorReport(ctx context.Context, ws workspace.Info, cfg config.Con
 		GitRepo:          ws.IsGitRepo,
 		Flow:             phaseNames(phases),
 		ProviderHealth:   a.providerStatuses(ctx, cfg, phases),
+		PhaseProviders:   a.phaseProviderViews(ctx, phases),
 		CurrentRun:       newCurrentRunView(l.StatusPath, status),
 		Worktree:         worktreeView(wt, ws, cfg),
 		Backup:           l.DescribeBackup(),
@@ -569,6 +599,49 @@ func (a App) providerStatuses(ctx context.Context, cfg config.Config, phases []c
 		statuses = append(statuses, status)
 	}
 	return statuses
+}
+
+func (a App) phaseProviderViews(ctx context.Context, phases []config.PhaseConfig) []phaseProviderView {
+	views := make([]phaseProviderView, 0, len(phases))
+	for _, phaseCfg := range phases {
+		if phaseCfg.Kind != "agent" {
+			continue
+		}
+		view := phaseProviderView{
+			Phase: phaseCfg.Name,
+			Kind:  phaseCfg.Kind,
+			Primary: config.ModelConfig{
+				Provider: phaseCfg.Provider,
+				Model:    phaseCfg.Model,
+				Effort:   phaseCfg.Effort,
+			},
+			Fallback: phaseCfg.Fallback,
+		}
+		if err := a.Broker.Check(ctx, phaseCfg.Provider); err == nil {
+			view.SelectedProvider = phaseCfg.Provider
+			view.Resolution = "preferred_ready"
+		} else if phaseCfg.Fallback != nil {
+			view.DiagnosticSummary = provider.HumanStatus(provider.StatusFromError(err))
+			if fallbackErr := a.Broker.Check(ctx, phaseCfg.Fallback.Provider); fallbackErr == nil {
+				view.SelectedProvider = phaseCfg.Fallback.Provider
+				view.Resolution = "fallback_ready"
+			} else {
+				view.SelectedProvider = phaseCfg.Provider
+				view.Resolution = "unavailable"
+				if view.DiagnosticSummary == "" {
+					view.DiagnosticSummary = provider.HumanStatus(provider.StatusFromError(fallbackErr))
+				} else {
+					view.DiagnosticSummary += "; fallback " + phaseCfg.Fallback.Provider + ": " + provider.HumanStatus(provider.StatusFromError(fallbackErr))
+				}
+			}
+		} else {
+			view.SelectedProvider = phaseCfg.Provider
+			view.Resolution = "unavailable"
+			view.DiagnosticSummary = provider.HumanStatus(provider.StatusFromError(err))
+		}
+		views = append(views, view)
+	}
+	return views
 }
 
 func sourceLabel(kind string) string {
@@ -643,6 +716,22 @@ func newCurrentRunView(path string, status *phase.Status) currentRunView {
 	}
 	view.CompletedPhases = append(view.CompletedPhases, status.CompletedPhases...)
 	return view
+}
+
+func formatPhaseRuns(runs map[string]int) string {
+	if len(runs) == 0 {
+		return "none"
+	}
+	names := make([]string, 0, len(runs))
+	for name := range runs {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	parts := make([]string, 0, len(names))
+	for _, name := range names {
+		parts = append(parts, fmt.Sprintf("%s=%d", name, runs[name]))
+	}
+	return strings.Join(parts, ", ")
 }
 
 func newRouterView(path string, decision *router.Decision) routerView {

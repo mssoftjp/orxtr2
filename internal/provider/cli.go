@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -75,13 +76,13 @@ func StatusFromError(err error) Status {
 		status.Kind = string(diag.Kind)
 		status.Summary = diag.Summary
 		status.Detail = diag.Detail
-		status.NextAction = nextActionForKind(diag.Kind)
+		status.NextAction = nextActionForStatus(diag.Provider, diag.Kind)
 		return status
 	}
 	status.Kind = string(DiagnosticInvocation)
 	status.Summary = "provider check failed"
 	status.Detail = err.Error()
-	status.NextAction = nextActionForKind(DiagnosticInvocation)
+	status.NextAction = nextActionForStatus("", DiagnosticInvocation)
 	return status
 }
 
@@ -89,33 +90,37 @@ func HumanStatus(status Status) string {
 	if status.OK {
 		return "ready"
 	}
+	providerName := firstNonEmpty(status.Provider, "provider")
 	switch status.Kind {
 	case string(DiagnosticMissingBinary):
-		return fmt.Sprintf("missing CLI binary (%s)", status.Detail)
+		return fmt.Sprintf("missing CLI binary for %s (%s)", providerName, status.Detail)
 	case string(DiagnosticAuth):
-		return firstNonEmpty("authentication required; run `codex login`: "+status.Detail, status.Summary)
+		return firstNonEmpty(fmt.Sprintf("authentication required for %s; %s: %s", providerName, loginAction(status.Provider), status.Detail), status.Summary)
 	case string(DiagnosticCapability):
-		return firstNonEmpty("CLI lacks the required flags; upgrade the codex CLI: "+status.Detail, status.Summary)
+		return firstNonEmpty(fmt.Sprintf("%s CLI lacks the required flags or capabilities: %s", providerName, status.Detail), status.Summary)
 	case string(DiagnosticRepoCheck):
-		return firstNonEmpty("repository check failed; run inside a git repo or allow repo-check bypass where appropriate: "+status.Detail, status.Summary)
+		return firstNonEmpty(fmt.Sprintf("%s repository check failed; run inside a git repo or allow repo-check bypass where appropriate: %s", providerName, status.Detail), status.Summary)
 	case string(DiagnosticStructuredOutput):
-		return firstNonEmpty("structured output failed; confirm the codex CLI supports --output-schema/--output-last-message: "+status.Detail, status.Summary)
+		return firstNonEmpty(fmt.Sprintf("%s structured output failed; confirm the CLI supports the expected schema flags: %s", providerName, status.Detail), status.Summary)
 	default:
 		return firstNonEmpty(status.Summary+": "+status.Detail, status.Detail, status.Summary, "provider check failed")
 	}
 }
 
-func nextActionForKind(kind DiagnosticKind) string {
+func nextActionForStatus(provider string, kind DiagnosticKind) string {
 	switch kind {
 	case DiagnosticMissingBinary:
-		return "install the codex CLI and ensure it is on PATH"
+		return fmt.Sprintf("install the %s CLI and ensure it is on PATH", firstNonEmpty(provider, "provider"))
 	case DiagnosticAuth:
-		return "run `codex login` and retry"
+		return loginAction(provider) + " and retry"
 	case DiagnosticCapability:
-		return "upgrade the codex CLI to a version that supports structured output flags"
+		return fmt.Sprintf("upgrade the %s CLI to a version that supports the required structured output flags", firstNonEmpty(provider, "provider"))
 	case DiagnosticRepoCheck:
 		return "run inside a git repository or keep repo-check bypass enabled for this call"
 	case DiagnosticStructuredOutput:
+		if provider == "claude" {
+			return "verify the claude CLI supports --print, --output-format, --json-schema, and --permission-mode"
+		}
 		return "verify the codex CLI supports --output-schema and --output-last-message"
 	default:
 		return "retry the provider command and inspect stderr details if it still fails"
@@ -130,6 +135,9 @@ func (CLIBroker) Check(ctx context.Context, provider string) error {
 	path, err := exec.LookPath(command)
 	if err != nil {
 		return &DiagnosticError{Provider: provider, Kind: DiagnosticMissingBinary, Summary: "provider binary not found", Detail: command}
+	}
+	if provider == "claude" {
+		return checkClaude(ctx, path)
 	}
 	checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -166,6 +174,9 @@ func (CLIBroker) Run(ctx context.Context, call model.Call) (json.RawMessage, err
 	}
 	if _, err := exec.LookPath(command); err != nil {
 		return nil, &DiagnosticError{Provider: call.Provider, Kind: DiagnosticMissingBinary, Summary: "provider binary not found", Detail: command}
+	}
+	if call.Provider == "claude" {
+		return runClaude(ctx, command, call)
 	}
 	schemaPath, resultPath, ioDir, cleanup, err := prepareCodexFiles(call)
 	if err != nil {
@@ -210,6 +221,8 @@ func resolveCommand(provider string) (string, error) {
 	switch strings.TrimSpace(provider) {
 	case "codex":
 		return "codex", nil
+	case "claude":
+		return "claude", nil
 	default:
 		return "", fmt.Errorf("provider %q is not supported by this build", strings.TrimSpace(provider))
 	}
@@ -313,6 +326,119 @@ func classifyCLIError(provider string, runErr error, stderr string) error {
 			detail = runErr.Error()
 		}
 		return &DiagnosticError{Provider: provider, Kind: DiagnosticInvocation, Summary: "provider command failed", Detail: detail}
+	}
+}
+
+func checkClaude(ctx context.Context, commandPath string) error {
+	authOut, err := exec.CommandContext(ctx, commandPath, "auth", "status").CombinedOutput()
+	if err != nil {
+		return &DiagnosticError{Provider: "claude", Kind: DiagnosticAuth, Summary: "provider authentication failed", Detail: strings.TrimSpace(string(authOut))}
+	}
+	var authStatus struct {
+		LoggedIn bool `json:"loggedIn"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(authOut), &authStatus); err != nil {
+		return &DiagnosticError{Provider: "claude", Kind: DiagnosticCapability, Summary: "provider auth status returned unexpected output", Detail: strings.TrimSpace(string(authOut))}
+	}
+	if !authStatus.LoggedIn {
+		return &DiagnosticError{Provider: "claude", Kind: DiagnosticAuth, Summary: "provider authentication failed", Detail: "claude auth status reports logged out"}
+	}
+	helpOut, err := exec.CommandContext(ctx, commandPath, "--help").CombinedOutput()
+	if err != nil {
+		return &DiagnosticError{Provider: "claude", Kind: DiagnosticCapability, Summary: "provider CLI help failed", Detail: strings.TrimSpace(string(helpOut))}
+	}
+	helpText := string(helpOut)
+	for _, flag := range []string{"--print", "--output-format", "--json-schema", "--permission-mode"} {
+		if !strings.Contains(helpText, flag) {
+			return &DiagnosticError{Provider: "claude", Kind: DiagnosticCapability, Summary: "provider CLI does not support the required flags", Detail: "missing " + flag}
+		}
+	}
+	return nil
+}
+
+func runClaude(ctx context.Context, command string, call model.Call) (json.RawMessage, error) {
+	args := claudeCommandArgs(call)
+	cmd := exec.CommandContext(ctx, command, args...)
+	cmd.Dir = call.WorkspaceRoot
+	cmd.Stdin = strings.NewReader(call.Prompt)
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, classifyCLIError(call.Provider, err, stderr.String())
+	}
+	if raw, ok := lastClaudeStructuredOutput(stdout.Bytes()); ok {
+		return raw, nil
+	}
+	out := strings.TrimSpace(stdout.String())
+	if out != "" {
+		return nil, &DiagnosticError{Provider: call.Provider, Kind: DiagnosticStructuredOutput, Summary: "provider returned no structured output", Detail: out}
+	}
+	return nil, &DiagnosticError{Provider: call.Provider, Kind: DiagnosticStructuredOutput, Summary: "provider returned empty structured output", Detail: strings.TrimSpace(stderr.String())}
+}
+
+func claudeCommandArgs(call model.Call) []string {
+	args := []string{
+		"--print",
+		"--output-format", "stream-json",
+		"--verbose",
+		"--permission-mode", claudePermissionMode(call.Mode),
+	}
+	if strings.TrimSpace(call.SchemaJSON) != "" {
+		args = append(args, "--json-schema", strings.TrimSpace(call.SchemaJSON))
+	}
+	if strings.TrimSpace(call.Model) != "" {
+		args = append(args, "--model", call.Model)
+	}
+	if strings.TrimSpace(call.Effort) != "" {
+		args = append(args, "--effort", call.Effort)
+	}
+	return args
+}
+
+func claudePermissionMode(mode string) string {
+	if strings.TrimSpace(mode) == "mutate" {
+		return "dontAsk"
+	}
+	return "plan"
+}
+
+func lastClaudeStructuredOutput(stdout []byte) (json.RawMessage, bool) {
+	scanner := bufio.NewScanner(bytes.NewReader(stdout))
+	var last json.RawMessage
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		var payload map[string]any
+		if err := json.Unmarshal([]byte(line), &payload); err != nil {
+			continue
+		}
+		if raw, ok := payload["structured_output"]; ok {
+			if encoded, err := json.Marshal(raw); err == nil && json.Valid(encoded) {
+				last = encoded
+			}
+			continue
+		}
+		if rawType, _ := payload["type"].(string); rawType == "result" {
+			if text, _ := payload["result"].(string); json.Valid([]byte(strings.TrimSpace(text))) {
+				last = json.RawMessage(strings.TrimSpace(text))
+			}
+		}
+	}
+	return last, len(last) != 0
+}
+
+func loginAction(provider string) string {
+	switch provider {
+	case "claude":
+		return "run `claude login`"
+	case "codex":
+		return "run `codex login`"
+	default:
+		return "re-authenticate with the provider CLI"
 	}
 }
 

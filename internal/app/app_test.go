@@ -62,7 +62,8 @@ func TestDoctorPrefersPrimaryCodexProvider(t *testing.T) {
 		"config_sample:",
 		"provider[codex]: ready",
 		"provider[claude]:",
-		"flow: plan -> implement -> review -> acceptance",
+		"phase[plan1]: claude/claude-opus-4-6/high fallback=codex/gpt-5.4/high selected=codex resolution=fallback_ready",
+		"flow: plan1 -> plan2 -> implement -> check -> review -> fix -> review2 -> fix2 -> acceptance",
 		"current_run: none (",
 		"backup: no backup snapshot present",
 	} {
@@ -186,7 +187,7 @@ func TestShowStatusReadsCurrentRun(t *testing.T) {
 	if err := l.EnsureRunDirs(); err != nil {
 		t.Fatalf("EnsureRunDirs: %v", err)
 	}
-	status := phase.Status{RunState: "finished", TaskState: "done", CurrentPhase: "acceptance", Summary: "all green", PhaseIndex: 4, TotalPhases: 4}
+	status := phase.Status{RunState: "finished", TaskState: "done", CurrentPhase: "acceptance", Summary: "all green", PhaseIndex: 9, TotalPhases: 9, PhaseRuns: map[string]int{"acceptance": 1, "plan1": 1}}
 	if err := l.WriteJSON(l.StatusPath, status); err != nil {
 		t.Fatalf("WriteJSON: %v", err)
 	}
@@ -201,7 +202,8 @@ func TestShowStatusReadsCurrentRun(t *testing.T) {
 		"config_source: default (",
 		"state: finished",
 		"task_state: done",
-		"phase: acceptance (4/4)",
+		"phase: acceptance (9/9)",
+		"phase_runs: acceptance=1, plan1=1",
 		"summary: all green",
 		"backup: no backup snapshot present",
 	} {
@@ -248,6 +250,11 @@ func TestDoctorJSONIncludesProviderHealthAndConfigSource(t *testing.T) {
 			Provider string `json:"provider"`
 			OK       bool   `json:"ok"`
 		} `json:"provider_health"`
+		PhaseProviders []struct {
+			Phase            string `json:"phase"`
+			SelectedProvider string `json:"selected_provider"`
+			Resolution       string `json:"resolution"`
+		} `json:"phase_providers"`
 	}
 	if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
 		t.Fatalf("Unmarshal: %v\n%s", err, stdout.String())
@@ -260,6 +267,9 @@ func TestDoctorJSONIncludesProviderHealthAndConfigSource(t *testing.T) {
 	}
 	if len(report.ProviderHealth) == 0 || report.ProviderHealth[0].Provider != "codex" || !report.ProviderHealth[0].OK {
 		t.Fatalf("provider health = %+v", report.ProviderHealth)
+	}
+	if len(report.PhaseProviders) == 0 || report.PhaseProviders[0].Phase != "plan1" {
+		t.Fatalf("phase providers = %+v", report.PhaseProviders)
 	}
 }
 
@@ -347,7 +357,7 @@ func TestShowRouterJSONReadsLatestDecision(t *testing.T) {
 		"decision":    "continue",
 		"next_phase":  "implement",
 		"reason":      "standard phase progression",
-		"reason_code": "deterministic_next_phase",
+		"reason_code": "catalog_next_phase",
 		"source":      "deterministic",
 		"questions":   []string{},
 	}); err != nil {
@@ -374,7 +384,7 @@ func TestShowRouterJSONReadsLatestDecision(t *testing.T) {
 	if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
 		t.Fatalf("Unmarshal: %v\n%s", err, stdout.String())
 	}
-	if report.Version != 1 || report.Path == "" || !report.Router.Present || report.Router.Path == "" || report.Router.Decision != "continue" || report.Router.NextPhase != "implement" || report.Router.Source != "deterministic" || report.Router.Policy != "deterministic" || report.Router.ReasonCode != "deterministic_next_phase" {
+	if report.Version != 1 || report.Path == "" || !report.Router.Present || report.Router.Path == "" || report.Router.Decision != "continue" || report.Router.NextPhase != "implement" || report.Router.Source != "deterministic" || report.Router.Policy != "deterministic" || report.Router.ReasonCode != "catalog_next_phase" {
 		t.Fatalf("router = %+v", report.Router)
 	}
 }
@@ -391,9 +401,9 @@ func TestShowStatusJSONKeepsStableCurrentRunShapeAcrossStates(t *testing.T) {
 		t.Fatalf("EnsureRunDirs: %v", err)
 	}
 	cases := []phase.Status{
-		{RunState: "running", TaskState: "", CurrentPhase: "implement", PhaseIndex: 2, TotalPhases: 4, StartedAt: "2026-04-06T09:00:00Z", UpdatedAt: "2026-04-06T09:01:00Z", PhaseRuns: map[string]int{"implement": 1}},
-		{RunState: "finished", TaskState: "retryable_error", CurrentPhase: "acceptance", PhaseIndex: 4, TotalPhases: 4, StartedAt: "2026-04-06T09:00:00Z", UpdatedAt: "2026-04-06T09:02:00Z", FinishedAt: "2026-04-06T09:02:00Z", CompletedPhases: []string{"plan", "implement", "review"}},
-		{RunState: "finished", TaskState: "done", CurrentPhase: "acceptance", PhaseIndex: 4, TotalPhases: 4, StartedAt: "2026-04-06T09:00:00Z", UpdatedAt: "2026-04-06T09:03:00Z", FinishedAt: "2026-04-06T09:03:00Z", CompletedPhases: []string{"plan", "implement", "review", "acceptance"}},
+		{RunState: "running", TaskState: "", CurrentPhase: "implement", PhaseIndex: 3, TotalPhases: 9, StartedAt: "2026-04-06T09:00:00Z", UpdatedAt: "2026-04-06T09:01:00Z", PhaseRuns: map[string]int{"implement": 1}},
+		{RunState: "finished", TaskState: "retryable_error", CurrentPhase: "acceptance", PhaseIndex: 9, TotalPhases: 9, StartedAt: "2026-04-06T09:00:00Z", UpdatedAt: "2026-04-06T09:02:00Z", FinishedAt: "2026-04-06T09:02:00Z", CompletedPhases: []string{"plan1", "plan2", "implement", "check", "review", "fix", "review2", "fix2"}},
+		{RunState: "finished", TaskState: "done", CurrentPhase: "acceptance", PhaseIndex: 9, TotalPhases: 9, StartedAt: "2026-04-06T09:00:00Z", UpdatedAt: "2026-04-06T09:03:00Z", FinishedAt: "2026-04-06T09:03:00Z", CompletedPhases: []string{"plan1", "plan2", "implement", "check", "review", "fix", "review2", "fix2", "acceptance"}},
 	}
 	for _, status := range cases {
 		if err := l.WriteJSON(l.StatusPath, status); err != nil {

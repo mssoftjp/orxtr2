@@ -1,17 +1,29 @@
 # orxtr2
 
-`orxtr2` is a lightweight local CLI for codex-first workspace execution. It keeps the runtime contract simple: one request, one current run, one readable set of phase outputs.
+`orxtr2` is a lightweight local CLI for codex-first workspace execution. It keeps the runtime contract simple: one request, one current run, one readable set of phase outputs, while expressing the original multi-review catalog and provider intent in config.
 
 ## Standard Flow
 
-The default catalog is a single-pass product flow:
+The product standard catalog now mirrors the original request more closely:
 
-- `plan`
+- `plan1`
+- `plan2`
 - `implement`
+- `check`
 - `review`
+- `fix`
+- `review2`
+- `fix2`
 - `acceptance`
 
-The router can still choose a retry when needed, but the standard path is deterministic and readable. Phase artifacts live under `.orxtr2/current/phases/` as `plan.md`, `implement.md`, `review.md`, and `acceptance.md`.
+The deterministic path is readable by default:
+
+- `plan1 -> plan2 -> implement -> check -> review -> fix -> review2 -> fix2 -> acceptance`
+- `check` or `review` retryable insufficiency routes to `fix`
+- `review2` retryable insufficiency routes to `fix2`
+- acceptance failure retries from `implement` while its budget remains
+
+Phase artifacts live under `.orxtr2/current/phases/` as `plan1.md`, `plan2.md`, `implement.md`, `check.md`, `review.md`, `fix.md`, `review2.md`, `fix2.md`, and `acceptance.md`.
 
 ## Commands
 
@@ -28,7 +40,7 @@ go run ./cmd/orxtr2 show detail
 go run ./cmd/orxtr2 show phase implement
 ```
 
-`doctor` reports `workspace_root`, `invocation_cwd`, `execution_root`, config source, provider health, worktree state, backup state, and acceptance commands. `show status` uses the same vocabulary for the current run. `show router --json` exposes the latest router decision, including `reason_code` and a normalized `policy` so deterministic routing, acceptance exceptions, and fallback exceptions stay distinguishable.
+`doctor` reports `workspace_root`, `invocation_cwd`, `execution_root`, config source, provider health, phase-level preferred/fallback resolution, worktree state, backup state, and acceptance commands. `show status` uses the same vocabulary for the current run. `show router --json` exposes the latest router decision, including `reason_code` and a normalized `policy` so deterministic routing, acceptance exceptions, and fallback exceptions stay distinguishable.
 
 The JSON surfaces are intentionally stable now:
 
@@ -38,7 +50,7 @@ The JSON surfaces are intentionally stable now:
 - `backup` always returns `path`, `next_path`, and `replacement_policy`, so `current.next` and `current.bak` are machine-visible
 - `show router --json` always returns `version`, `path`, and `router.present`, plus `reason_code` and `policy` when a decision exists
 
-`show status` is intended to be polled while `run` is active. The status file is written before each phase starts, so a long `implement` or `review` step still exposes the current phase, step number, execution root, and worktree mode.
+`show status` is intended to be polled while `run` is active. The status file is written before each phase starts, and the displayed phase index is the catalog position rather than the cumulative retry count. Use `phase_runs` and `completed_phases` to understand loops and retries.
 
 ## Config And Runtime Boundary
 
@@ -69,10 +81,15 @@ Runtime-generated state is limited to:
       handoff.md
       inputs.json
     phases/
-      01-plan/
-      02-implement/
-      03-review/
-      04-acceptance/
+      01-plan1/
+      02-plan2/
+      03-implement/
+      04-check/
+      05-review/
+      06-fix/
+      07-review2/
+      08-fix2/
+      09-acceptance/
     router/
       01.json
       latest.json
@@ -85,7 +102,7 @@ Runtime-generated state is limited to:
 
 Managed worktrees are retained for inspection after a run, then cleaned up at the start of the next `orxtr2 run` before reuse. The policy and fallback reason are written into `.orxtr2/current/worktree.json` and surfaced by `doctor` / `show status`.
 
-Provider diagnostics now carry an explicit next step in both text and JSON. `doctor --json` includes `provider_health[].next_action`, so downstream tooling can show a direct fix for auth, capability, repo-check, and structured-output failures.
+Provider diagnostics now carry an explicit next step in both text and JSON. `doctor --json` includes `provider_health[].next_action`, and `doctor` also shows per-phase resolution such as "preferred claude unavailable, fallback codex ready". That means claude/opus-preferred phases remain diagnosable without breaking `doctor`, `run`, or `show` in codex-only environments.
 
 ## Request And Routing Notes
 
@@ -93,8 +110,10 @@ Request normalization accepts both sectioned Markdown and plain-text labels such
 
 Routing is deterministic on the happy path:
 
-- `plan -> implement -> review -> acceptance`
-- terminal phase states stay terminal
+- `plan1 -> plan2 -> implement -> check -> review -> fix -> review2 -> fix2 -> acceptance`
+- terminal phase states stay terminal unless the policy has a defined verification loop
+- `check` / `review` retryable insufficiency continues to `fix`
+- `review2` retryable insufficiency continues to `fix2`
 - acceptance success finishes the run
 - acceptance failure retries from `implement` only while implement budget remains
 
@@ -115,7 +134,7 @@ Optional real codex smoke path with a lightweight model:
 ORXTR2_E2E_CODEX=1 go test ./internal/app -run TestE2ECodexMiniFlow -count=1
 ```
 
-That smoke test is opt-in, requires working codex credentials, and forces `gpt-5.4-mini` for compiler, router, and agent phases. It runs with `--worktree off` in a temp repo, can be launched from a subdirectory, and verifies final `task_state`, the router terminal decision, a concrete file change, acceptance verification scope, and the JSON status/router surfaces.
+That smoke test is opt-in, requires working codex credentials, and keeps the lightweight path codex-mini-first even under the 9-phase catalog. It forces `gpt-5.4-mini` for compiler, router, and agent phases, runs with `--worktree off` in a temp repo, can be launched from a subdirectory, and verifies final `task_state`, the router terminal decision, a concrete file change, acceptance verification scope, and the JSON status/router surfaces.
 
 The default Go acceptance heuristic is intentionally small but less `orxtr2`-specific now:
 
@@ -124,7 +143,15 @@ The default Go acceptance heuristic is intentionally small but less `orxtr2`-spe
 - otherwise prefer the only `cmd/*` target when there is exactly one
 - otherwise fall back to `go build ./...`
 
-`doctor` prints the heuristic reason so the default is easy to audit before the first run. Provider diagnostics are also more direct: auth failures point to `codex login`, capability failures point to upgrading the CLI, structured-output failures mention the required flags, and repo-check failures explain when git-repo context matters.
+`doctor` prints the heuristic reason so the default is easy to audit before the first run. The standard provider policy is:
+
+- `plan1`, `review`, and `review2`: prefer `claude-opus-4-6` with codex `gpt-5.4 high` fallback
+- `plan2`: codex `gpt-5.4 high`
+- `implement`, `fix`, and `fix2`: codex `gpt-5.4 medium`
+- `check`: codex `gpt-5.4-mini medium`
+- `acceptance`: configured shell commands
+
+If the preferred provider is unavailable, `doctor` shows why and whether fallback can run. Auth failures point to `codex login` or `claude login`, capability failures point to upgrading the relevant CLI, structured-output failures mention the expected flags, and repo-check failures explain when git-repo context matters.
 
 ## Constraints
 

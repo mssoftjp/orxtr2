@@ -24,15 +24,32 @@
   },
   "phases": [
     {
-      "name": "plan",
+      "name": "plan1",
+      "kind": "agent",
+      "mode": "inspect",
+      "provider": "claude",
+      "model": "claude-opus-4-6",
+      "effort": "high",
+      "fallback": {
+        "provider": "codex",
+        "model": "gpt-5.4",
+        "effort": "high"
+      },
+      "purpose": "Shape the initial approach",
+      "instructions": "Review the request, constraints, target files, and verification needs. Produce an initial execution plan that matches the original requirement intent.",
+      "output_file": "plan1.md",
+      "max_runs": 1
+    },
+    {
+      "name": "plan2",
       "kind": "agent",
       "mode": "inspect",
       "provider": "codex",
       "model": "gpt-5.4",
       "effort": "high",
-      "purpose": "Shape the approach",
-      "instructions": "Review the request, constraints, target files, and verification needs. Produce a concise execution plan.",
-      "output_file": "plan.md",
+      "purpose": "Refine the executable plan",
+      "instructions": "Refine the approach into an implementation-ready plan with explicit file targets, verification steps, and handoff expectations.",
+      "output_file": "plan2.md",
       "max_runs": 1
     },
     {
@@ -48,15 +65,73 @@
       "max_runs": 3
     },
     {
-      "name": "review",
+      "name": "check",
       "kind": "agent",
       "mode": "inspect",
       "provider": "codex",
       "model": "gpt-5.4-mini",
       "effort": "medium",
+      "purpose": "Run a lightweight verification pass",
+      "instructions": "Perform a lightweight verification pass, focusing on obvious defects, missing updates, and whether the change is ready for deeper review.",
+      "output_file": "check.md",
+      "max_runs": 2
+    },
+    {
+      "name": "review",
+      "kind": "agent",
+      "mode": "inspect",
+      "provider": "claude",
+      "model": "claude-opus-4-6",
+      "effort": "high",
+      "fallback": {
+        "provider": "codex",
+        "model": "gpt-5.4",
+        "effort": "high"
+      },
       "purpose": "Review the result",
       "instructions": "Review the current changes with a bug, regression, and missing-test focus. Keep it concise and actionable.",
       "output_file": "review.md",
+      "max_runs": 2
+    },
+    {
+      "name": "fix",
+      "kind": "agent",
+      "mode": "mutate",
+      "provider": "codex",
+      "model": "gpt-5.4",
+      "effort": "medium",
+      "purpose": "Address review findings",
+      "instructions": "Address issues found during check or review, update verification as needed, and summarize what changed.",
+      "output_file": "fix.md",
+      "max_runs": 2
+    },
+    {
+      "name": "review2",
+      "kind": "agent",
+      "mode": "inspect",
+      "provider": "claude",
+      "model": "claude-opus-4-6",
+      "effort": "high",
+      "fallback": {
+        "provider": "codex",
+        "model": "gpt-5.4",
+        "effort": "high"
+      },
+      "purpose": "Confirm the fixes",
+      "instructions": "Review the latest changes again with a strict bug, regression, and missing-test focus before acceptance.",
+      "output_file": "review2.md",
+      "max_runs": 2
+    },
+    {
+      "name": "fix2",
+      "kind": "agent",
+      "mode": "mutate",
+      "provider": "codex",
+      "model": "gpt-5.4",
+      "effort": "medium",
+      "purpose": "Address follow-up review findings",
+      "instructions": "Apply any remaining corrections from the second review and summarize the final adjustments.",
+      "output_file": "fix2.md",
       "max_runs": 2
     },
     {

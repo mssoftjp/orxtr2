@@ -133,11 +133,50 @@ func TestCommandArgsUseFullAutoForMutate(t *testing.T) {
 }
 
 func TestResolveCommandRejectsUnknownProvider(t *testing.T) {
-	if _, err := resolveCommand("claude"); err == nil {
-		t.Fatal("expected unsupported provider error")
+	if got, err := resolveCommand("claude"); err != nil || got != "claude" {
+		t.Fatalf("resolveCommand(claude) = %q, %v", got, err)
 	}
 	if _, err := resolveCommand("mystery"); err == nil {
 		t.Fatal("expected unsupported provider error")
+	}
+}
+
+func TestCLIBrokerCheckSupportsClaudeAndRunParsesStructuredOutput(t *testing.T) {
+	binDir := t.TempDir()
+	script := filepath.Join(binDir, "claude")
+	body := `#!/bin/sh
+set -eu
+if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
+  printf '{"loggedIn":true}\n'
+  exit 0
+fi
+if [ "$1" = "--help" ]; then
+  printf '%s\n' '--print --output-format --json-schema --permission-mode'
+  exit 0
+fi
+printf '%s\n' '{"type":"result","structured_output":{"ok":true}}'
+`
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if err := (CLIBroker{}).Check(context.Background(), "claude"); err != nil {
+		t.Fatalf("Check: %v", err)
+	}
+	raw, err := (CLIBroker{}).Run(context.Background(), model.Call{
+		Provider:      "claude",
+		Model:         "claude-opus-4-6",
+		Effort:        "high",
+		Mode:          "inspect",
+		Prompt:        "ignored",
+		WorkspaceRoot: t.TempDir(),
+		SchemaJSON:    `{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}`,
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if string(raw) != `{"ok":true}` {
+		t.Fatalf("raw = %s", raw)
 	}
 }
 
@@ -306,7 +345,7 @@ func TestStatusFromErrorAndHumanStatus(t *testing.T) {
 	if status.OK || status.Kind != string(DiagnosticCapability) {
 		t.Fatalf("status = %+v", status)
 	}
-	if got := HumanStatus(status); !strings.Contains(got, "upgrade the codex CLI") {
+	if got := HumanStatus(status); !strings.Contains(got, "codex CLI lacks the required flags or capabilities") {
 		t.Fatalf("human status = %q", got)
 	}
 }

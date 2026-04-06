@@ -75,6 +75,11 @@ type RunOptions struct {
 	WorktreeMode  string
 }
 
+type phaseExecution struct {
+	Config   config.PhaseConfig
+	Warnings []string
+}
+
 func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) {
 	now := r.now()
 	if err := opts.Layout.EnsureStore(); err != nil {
@@ -133,7 +138,7 @@ func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) 
 		RunState:      "running",
 		StartedAt:     now.Format(time.RFC3339),
 		UpdatedAt:     now.Format(time.RFC3339),
-		TotalPhases:   totalCap,
+		TotalPhases:   len(resolvedPhases),
 		ExecutionRoot: executionRoot,
 		WorktreeMode:  wt.Mode,
 		WorktreeRoot:  worktreeRoot,
@@ -152,9 +157,18 @@ func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) 
 	var final FinalResult
 	for step := 1; step <= totalCap; step++ {
 		phaseCfg := mustPhase(resolvedPhases, nextPhase)
+		execution := phaseExecution{Config: phaseCfg}
+		if phaseCfg.Kind == "agent" {
+			execution, err = r.resolvePhaseExecution(ctx, phaseCfg)
+			if err != nil {
+				return FinalResult{}, r.failRun(activeLayout, &status, "retryable_error", err)
+			}
+			phaseCfg = execution.Config
+		}
 		status.CurrentPhase = phaseCfg.Name
-		status.PhaseIndex = step
+		status.PhaseIndex = phaseCatalogIndex(resolvedPhases, phaseCfg.Name)
 		status.PhaseRuns[phaseCfg.Name]++
+		status.Warnings = append(status.Warnings, execution.Warnings...)
 		status.UpdatedAt = r.now().Format(time.RFC3339)
 		if err := activeLayout.WriteJSON(activeLayout.StatusPath, status); err != nil {
 			return FinalResult{}, err
@@ -287,6 +301,27 @@ func (r Runtime) runPhase(ctx context.Context, phaseCfg config.PhaseConfig, exec
 		AllowOutsideGit: true,
 	})
 	if err != nil {
+		if phaseCfg.Fallback != nil {
+			fallbackRaw, fallbackErr := r.Broker.Run(ctx, model.Call{
+				Provider:        phaseCfg.Fallback.Provider,
+				Model:           phaseCfg.Fallback.Model,
+				Effort:          phaseCfg.Fallback.Effort,
+				Mode:            phaseCfg.Mode,
+				Prompt:          prompt,
+				WorkspaceRoot:   executionRoot,
+				OutputDir:       phaseDir,
+				SchemaJSON:      finalSchema,
+				AllowOutsideGit: true,
+			})
+			if fallbackErr == nil {
+				raw = fallbackRaw
+				err = nil
+			} else {
+				return FinalResult{}, nil, fmt.Errorf("phase %s provider %s failed: %w; fallback %s also failed: %v", phaseCfg.Name, phaseCfg.Provider, err, phaseCfg.Fallback.Provider, fallbackErr)
+			}
+		}
+	}
+	if err != nil {
 		return FinalResult{}, nil, err
 	}
 	var result FinalResult
@@ -298,6 +333,27 @@ func (r Runtime) runPhase(ctx context.Context, phaseCfg config.PhaseConfig, exec
 		return FinalResult{}, nil, err
 	}
 	return result, artifactPaths, nil
+}
+
+func (r Runtime) resolvePhaseExecution(ctx context.Context, phaseCfg config.PhaseConfig) (phaseExecution, error) {
+	selected := phaseCfg
+	if phaseCfg.Fallback == nil || r.Broker == nil {
+		return phaseExecution{Config: selected}, nil
+	}
+	if err := r.Broker.Check(ctx, phaseCfg.Provider); err == nil {
+		return phaseExecution{Config: selected}, nil
+	} else {
+		warning := fmt.Sprintf("phase %s preferred provider %s unavailable; trying fallback %s: %s", phaseCfg.Name, phaseCfg.Provider, phaseCfg.Fallback.Provider, err)
+		if fallbackErr := r.Broker.Check(ctx, phaseCfg.Fallback.Provider); fallbackErr == nil {
+			selected.Provider = phaseCfg.Fallback.Provider
+			selected.Model = phaseCfg.Fallback.Model
+			selected.Effort = phaseCfg.Fallback.Effort
+			selected.Fallback = nil
+			return phaseExecution{Config: selected, Warnings: []string{warning}}, nil
+		} else {
+			return phaseExecution{}, fmt.Errorf("%s; fallback %s is also unavailable: %w", warning, phaseCfg.Fallback.Provider, fallbackErr)
+		}
+	}
 }
 
 func (r Runtime) decideNext(ctx context.Context, routerModel config.ModelConfig, detail request.Detail, status Status, phases []config.PhaseConfig, handoff, latestResult string, artifacts []string, lastPhase, lastTaskState string, acceptanceFailed bool, executionRoot string) (router.Decision, error) {
@@ -509,6 +565,15 @@ func mustPhase(phases []config.PhaseConfig, name string) config.PhaseConfig {
 		}
 	}
 	panic("unknown phase: " + name)
+}
+
+func phaseCatalogIndex(phases []config.PhaseConfig, name string) int {
+	for i, phase := range phases {
+		if phase.Name == name {
+			return i + 1
+		}
+	}
+	return 0
 }
 
 func (r Runtime) now() time.Time {

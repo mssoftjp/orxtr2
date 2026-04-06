@@ -1,12 +1,14 @@
 package config
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 )
 
-func TestDefaultUsesCodexCatalog(t *testing.T) {
+func TestDefaultUsesNinePhaseCatalog(t *testing.T) {
 	root := t.TempDir()
 	if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte("module example.com/test\n\ngo 1.24.0\n"), 0o644); err != nil {
 		t.Fatalf("WriteFile(go.mod): %v", err)
@@ -18,14 +20,21 @@ func TestDefaultUsesCodexCatalog(t *testing.T) {
 	if cfg.DefaultProvider != "codex" {
 		t.Fatalf("default provider = %q", cfg.DefaultProvider)
 	}
-	if len(cfg.Phases) != 4 {
-		t.Fatalf("phase count = %d", len(cfg.Phases))
+	wantNames := []string{"plan1", "plan2", "implement", "check", "review", "fix", "review2", "fix2", "acceptance"}
+	if got := phaseNames(cfg.Phases); !reflect.DeepEqual(got, wantNames) {
+		t.Fatalf("phase names = %#v", got)
 	}
-	if cfg.Phases[0].Name != "plan" || cfg.Phases[0].OutputFile != "plan.md" {
-		t.Fatalf("unexpected first phase: %+v", cfg.Phases[0])
+	if cfg.Phases[0].Provider != "claude" || cfg.Phases[0].Model != "claude-opus-4-6" || cfg.Phases[0].Fallback == nil {
+		t.Fatalf("plan1 = %+v", cfg.Phases[0])
 	}
-	if cfg.Phases[2].Model != "gpt-5.4-mini" {
-		t.Fatalf("review model = %q", cfg.Phases[2].Model)
+	if cfg.Phases[1].Provider != "codex" || cfg.Phases[1].Model != "gpt-5.4" || cfg.Phases[1].Effort != "high" {
+		t.Fatalf("plan2 = %+v", cfg.Phases[1])
+	}
+	if cfg.Phases[3].Model != "gpt-5.4-mini" {
+		t.Fatalf("check model = %q", cfg.Phases[3].Model)
+	}
+	if cfg.Phases[4].Fallback == nil || cfg.Phases[6].Fallback == nil {
+		t.Fatalf("review fallbacks missing: review=%+v review2=%+v", cfg.Phases[4], cfg.Phases[6])
 	}
 	if got := cfg.Acceptance.Commands; len(got) != 2 || got[0] != "go test ./..." || got[1] != "go build ./cmd/orxtr2" {
 		t.Fatalf("acceptance commands = %#v", got)
@@ -98,10 +107,40 @@ func TestLoadResolvedPrefersSampleWhenWorkspaceConfigMissing(t *testing.T) {
 	}
 }
 
-func TestValidateRejectsBadPhase(t *testing.T) {
+func TestValidateRejectsBadFallback(t *testing.T) {
 	cfg := Default(t.TempDir())
-	cfg.Phases[0].MaxRuns = 0
+	cfg.Phases[0].Fallback = &ModelConfig{}
 	if err := Validate(cfg); err == nil {
 		t.Fatal("expected validation error")
 	}
+}
+
+func TestCheckedInConfigMatchesDefault(t *testing.T) {
+	root, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("Abs: %v", err)
+	}
+	want := Default(root)
+	for _, rel := range []string{filepath.Join(".orxtr2", "config.json"), filepath.Join(".orxtr2", "config.sample.json")} {
+		data, err := os.ReadFile(filepath.Join(root, rel))
+		if err != nil {
+			t.Fatalf("ReadFile(%s): %v", rel, err)
+		}
+		var got Config
+		if err := json.Unmarshal(data, &got); err != nil {
+			t.Fatalf("Unmarshal(%s): %v", rel, err)
+		}
+		applyDefaults(&got, root)
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s does not match default config\n got=%#v\nwant=%#v", rel, got, want)
+		}
+	}
+}
+
+func phaseNames(phases []PhaseConfig) []string {
+	names := make([]string, 0, len(phases))
+	for _, phase := range phases {
+		names = append(names, phase.Name)
+	}
+	return names
 }

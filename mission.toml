@@ -1,47 +1,44 @@
-goal = "orxtr2 の残存する完成度ギャップをまとめて詰め、real codex smoke の実用性、JSON 契約の安定性、request/router の edge case、acceptance の実用性、worktree/backup visibility、README の精度をさらに上げる。"
+goal = "orxtr2 を当初要件により近づけ、phase catalog と provider/model 方針を元の要求に合わせつつ、現在の codex-first 安定性を壊さない形で実装を拡張する。"
 
 tasks = [
-  "lightweight codex smoke path をさらに実用化し、可能なら writable な範囲で end-to-end 実行しやすい構成と検証内容に整える",
-  "doctor/show の JSON surface をさらに安定化し、broken config / no current run / running / failed / done の各状態で schema がぶれないようにする",
-  "request normalization の残り edge case を詰め、自由文・箇条書き混在・曖昧な done criteria・constraints の取りこぼしを減らす",
-  "router deterministic path と exception path の責務をさらに明確にし、needs_input / blocked / retryable_error / acceptance failure の扱いをより説明可能にする",
-  "acceptance heuristic と acceptance artifact の実用性をさらに上げ、何を確認したのかを明確に残す",
-  "current/current.next/current.bak と managed worktree の見え方・cleanup policy をさらに直感的にする",
-  "provider diagnostics の残りを詰め、codex auth/capability/repo-check/structured-output failure の next action をより明瞭にする",
-  "README と example config / sample config の説明を実装に完全同期させる",
-  "unit/regression/e2e tests を増やし、subdir execution, broken config JSON, acceptance retry, backup retention, warning filtering, smoke assertions を固める",
+  "default phase catalog を当初要求の `plan1 -> plan2 -> implement -> check -> review -> fix -> review2 -> fix2 -> acceptance` に寄せる",
+  "phase ごとの provider/model/effort 既定値を当初要求に近づける。特に `plan1` は opus4.6 相当、`plan2` は gpt-5.4 high、以降も要求どおりの意図を config に反映する",
+  "claude/opus 系が利用できない環境でも runtime が壊れないよう、doctor 表示、provider diagnostics、fallback policy を整える",
+  "現在の codex-first 実装を土台に、default config / sample config / README / doctor / tests を新 catalog に合わせて更新する",
+  "router と deterministic policy を新しい phase catalog 前提に調整し、標準遷移・review/fix ループ・acceptance retry が自然に読めるようにする",
+  "show status / show router / current artifact layout が新 phase catalog と整合するようにする",
+  "lightweight verification path は引き続き codex mini を優先しつつ、新 catalog でもテストが現実的に回るようにする",
+  "unit/regression/e2e tests を更新し、新 catalog と provider fallback / diagnostics / retry path を固める",
+  "README に、当初要求に寄せた標準 catalog と provider 方針、利用できない provider がある場合の見え方を簡潔に説明する",
 ]
 
 done_criteria = [
-  "JSON surface が主要状態で安定し、broken config や no current run でも機械利用しやすい",
-  "request normalization と router edge case のテストが増え、現状より崩れにくい",
-  "acceptance artifact が shallow ではなく verification scope を自然に伝える",
-  "worktree/current.bak policy が CLI と README で分かりやすくなる",
-  "provider diagnostics が今より直接的で、次に取るべき行動を示せる",
-  "lightweight codex smoke path が今より実用的で、final state / router / acceptance artifact / concrete file change を確認する",
-  "README が実装と完全に一致している",
+  "default catalog が `plan1, plan2, implement, check, review, fix, review2, fix2, acceptance` になっているか、少なくともその catalog を製品標準として表現している",
+  "phase ごとの provider/model/effort の既定値が当初要件に近い形で config に反映されている",
+  "claude/opus 系が使えない環境でも doctor / run / show が壊れず、診断可能である",
+  "router / deterministic policy が新 catalog 前提で整合している",
+  "README / config / doctor / tests が新 catalog と provider 方針に同期している",
   "`go test ./...` が成功する",
   "`go build ./cmd/orxtr2` が成功する",
 ]
 
 allowed_assumptions = [
   "参照元として `/Users/hidetoshi/Documents/Projects/orxtr` を read-only で見てよい",
-  "今回も codex を唯一の first-class provider として扱ってよい",
-  "lightweight verification は `gpt-5.4-mini` を優先してよい",
+  "ローカル環境で claude / opus 系 provider が常に使えるとは限らないため、診断と graceful degradation を入れてよい",
+  "lightweight verification は codex mini を優先してよい",
 ]
 
 forbidden_actions = [
   "このワークスペース外へ書き込まない",
   "他ディレクトリの既存ファイルを変更しない",
   "履歴管理や resume 機構を追加しない",
-  "未完成な multi-provider abstraction を広げない",
   "大規模な subsystem を増やしてシンプルさを損なわない",
 ]
 
 escalation_triggers = [
-  "real codex smoke をこの環境で自動化するには product scope を超える工夫が必要な場合",
-  "JSON surface の安定化が既存 CLI 契約の大きな変更になる場合",
-  "acceptance heuristic を一般化すると単純さを大きく損なう場合",
+  "当初要求どおりの provider/model 指定を入れると現行 runtime contract を大きく壊す場合",
+  "claude/opus 系未導入環境での graceful degradation 方針が割れる場合",
+  "9 phase catalog への回帰で current UX や tests の複雑化が大きすぎる場合",
 ]
 
 auto_response_policy = [
@@ -51,7 +48,7 @@ auto_response_policy = [
   "keep shell output small and never dump large files in full",
 ]
 
-token_budget_total = 24000000
+token_budget_total = 22000000
 on_budget_exhausted = "pause"
 
 [[phases]]
@@ -62,20 +59,17 @@ effort = "high"
 mode = "inspect"
 outputs = ["plan.md"]
 max_auto_continue = 2
-token_budget_total = 3500000
+token_budget_total = 3000000
 on_budget_exhausted = "pause"
 prompt = """
-この repository の現状を前提に、残存課題を詰める次 round の計画を作ってください。
+この repository の現状を前提に、当初要件との差分を埋める round の計画を作ってください。
 
 重点:
-- real codex smoke の実用性
-- JSON surface の安定化
-- request normalization edge case
-- router exception policy
-- acceptance artifact / heuristic quality
-- worktree/current.bak visibility
-- provider diagnostics
-- README / sample config
+- default phase catalog を 9 phase に戻す/寄せる
+- provider/model/effort の既定値を当初要求に近づける
+- claude/opus 未導入環境でも壊れない doctor/run/show
+- router / deterministic policy を新 catalog に合わせる
+- tests / README / sample config の同期
 
 plan.md には:
 1. 優先順位つきの作業項目
@@ -94,17 +88,17 @@ mode = "mutate"
 inputs = ["plan.md"]
 outputs = ["implement.md"]
 max_auto_continue = 5
-token_budget_total = 13000000
+token_budget_total = 12000000
 on_budget_exhausted = "pause"
 prompt = """
 plan.md に従って実装してください。
 
 今回の重点:
-- product finishing quality
-- JSON/human-readable contract quality
-- request/router/acceptance edge case quality
-- smoke coverage quality
-- README accuracy
+- original requirement alignment
+- 9 phase catalog
+- provider/model defaults
+- graceful degradation for unavailable providers
+- router/test/README synchronization
 
 README とテストも必要に応じて更新してください。
 
@@ -125,7 +119,7 @@ mode = "inspect"
 inputs = ["plan.md", "implement.md"]
 outputs = ["review.md"]
 max_auto_continue = 3
-token_budget_total = 3500000
+token_budget_total = 3000000
 on_budget_exhausted = "pause"
 on_insufficient = "rework"
 rework_target = "implement"
@@ -133,10 +127,10 @@ prompt = """
 変更をレビューしてください。
 
 重点:
-- JSON surface が本当に安定したか
-- request/router/acceptance 改善が superficial でないか
-- smoke coverage がまだ弱くないか
-- README と code の乖離が残っていないか
+- 9 phase catalog と provider defaults が本当に要件に寄ったか
+- unavailable provider 時の doctor/run/show が壊れていないか
+- router / retry policy が新 catalog と整合しているか
+- tests と README が十分か
 
 review.md は findings first, summary second で書いてください。
 問題が残るなら insufficient にしてください。
@@ -176,6 +170,6 @@ prompt = """
 - `go test ./...`
 - `go build ./cmd/orxtr2`
 
-可能なら lightweight codex smoke path の妥当性も確認してください。
-acceptance.md には結果要約、何を確認したか、残制約を簡潔に書いてください。
+必要なら unavailable provider の doctor surface も確認してください。
+acceptance.md には結果要約と残制約を書いてください。
 """

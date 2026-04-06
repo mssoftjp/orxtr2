@@ -1,7 +1,3 @@
-.orxtr/local.toml
-.orxtr/runtime/
-.orxtr/provider-results/
-.orxtr2/current/
-.orxtr2/current.next/
-.orxtr2/current.bak/
+.orxtr/
+.orxtr2/
 orxtr2
