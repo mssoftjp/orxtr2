@@ -23,6 +23,7 @@ import (
 
 type FinalResult struct {
 	TaskState  string            `json:"task_state"`
+	Verdict    string            `json:"verdict,omitempty"`
 	SummaryMD  string            `json:"summary_md"`
 	NextAction string            `json:"next_action"`
 	Questions  []string          `json:"questions"`
@@ -167,6 +168,9 @@ func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) 
 	nextPhase := resolvedPhases[0].Name
 	var final FinalResult
 	for step := 1; step <= totalCap; step++ {
+		if ctx.Err() != nil {
+			return FinalResult{}, r.interruptRun(activeLayout, &status, ctx.Err())
+		}
 		phaseCfg := mustPhase(resolvedPhases, nextPhase)
 		execution := phaseExecution{Config: phaseCfg}
 		if phaseCfg.Kind == "agent" {
@@ -188,12 +192,28 @@ func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) 
 		if err := os.MkdirAll(phaseDir, 0o755); err != nil {
 			return FinalResult{}, r.failRun(activeLayout, &status, "retryable_error", err)
 		}
-		prompt := buildPhasePrompt(detail, phaseCfg, status, activeLayout)
+		workingTreeSummary := ""
+		if len(status.CompletedPhases) > 0 {
+			workingTreeSummary = gitDiffStat(ctx, executionRoot)
+		}
+		prompt := buildPhasePrompt(detail, phaseCfg, status, activeLayout, workingTreeSummary)
 		if err := os.WriteFile(filepath.Join(phaseDir, "prompt.md"), []byte(prompt), 0o644); err != nil {
 			return FinalResult{}, r.failRun(activeLayout, &status, "retryable_error", err)
 		}
-		result, artifactPaths, err := r.runPhase(ctx, phaseCfg, executionRoot, phaseDir, prompt, opts.Config)
+		phaseCtx := ctx
+		cancelPhase := func() {}
+		if phaseCfg.TimeoutSeconds > 0 {
+			phaseCtx, cancelPhase = context.WithTimeout(ctx, time.Duration(phaseCfg.TimeoutSeconds)*time.Second)
+		}
+		result, artifactPaths, err := r.runPhase(phaseCtx, phaseCfg, executionRoot, phaseDir, prompt, opts.Config)
+		cancelPhase()
 		if err != nil {
+			if ctx.Err() != nil {
+				return FinalResult{}, r.interruptRun(activeLayout, &status, err)
+			}
+			if phaseCtx.Err() == context.DeadlineExceeded && phaseCfg.TimeoutSeconds > 0 {
+				return FinalResult{}, r.failRun(activeLayout, &status, "retryable_error", fmt.Errorf("phase %s timed out after %ds", phaseCfg.Name, phaseCfg.TimeoutSeconds))
+			}
 			return FinalResult{}, r.failRun(activeLayout, &status, "retryable_error", err)
 		}
 		resultPath := filepath.Join(phaseDir, "result.json")
@@ -227,20 +247,21 @@ func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) 
 		acceptanceFailed := phaseCfg.Name == "acceptance" && result.TaskState != "done"
 		var decision router.Decision
 		if !acceptanceFailed {
-			if deterministic, ok := router.Deterministic(phaseCfg.Name, result.TaskState, resolvedPhases, status.PhaseRuns); ok {
+			if deterministic, ok := router.Deterministic(phaseCfg.Name, result.TaskState, result.Verdict, resolvedPhases, status.PhaseRuns); ok {
 				deterministic.Source = "deterministic"
 				decision = deterministic
 			}
 		}
 		if decision.Decision == "" {
-			decision, err = r.decideNext(ctx, opts.Config.Router, detail, status, resolvedPhases, handoff, resultPath, artifactPaths, phaseCfg.Name, result.TaskState, acceptanceFailed, executionRoot)
+			routerGitSummary := gitDiffStat(ctx, executionRoot)
+			decision, err = r.decideNext(ctx, opts.Config.Router, detail, status, resolvedPhases, handoff, resultPath, artifactPaths, phaseCfg.Name, result.TaskState, acceptanceFailed, executionRoot, routerGitSummary)
 			if err != nil {
-				decision = router.Fallback(phaseCfg.Name, result.TaskState, resolvedPhases, status.PhaseRuns, acceptanceFailed)
+				decision = router.Fallback(phaseCfg.Name, result.TaskState, result.Verdict, resolvedPhases, status.PhaseRuns, acceptanceFailed)
 				status.Warnings = append(status.Warnings, fmt.Sprintf("router fallback after %s: %s", phaseCfg.Name, err))
 			} else {
 				decision.Source = "router"
 				if err := router.Validate(decision, resolvedPhases, status.PhaseRuns); err != nil {
-					decision = router.Fallback(phaseCfg.Name, result.TaskState, resolvedPhases, status.PhaseRuns, acceptanceFailed)
+					decision = router.Fallback(phaseCfg.Name, result.TaskState, result.Verdict, resolvedPhases, status.PhaseRuns, acceptanceFailed)
 					status.Warnings = append(status.Warnings, fmt.Sprintf("router fallback after %s: %s", phaseCfg.Name, err))
 				}
 			}
@@ -268,6 +289,7 @@ func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) 
 			}
 			final = FinalResult{
 				TaskState:  decision.Decision,
+				Verdict:    result.Verdict,
 				SummaryMD:  firstNonEmpty(result.SummaryMD, decision.Reason),
 				NextAction: result.NextAction,
 				Questions:  questionsForFinal(decision, result),
@@ -312,6 +334,9 @@ func (r Runtime) runPhase(ctx context.Context, phaseCfg config.PhaseConfig, exec
 		AllowOutsideGit: true,
 	})
 	if err != nil {
+		if ctx.Err() != nil {
+			return FinalResult{}, nil, err
+		}
 		if phaseCfg.Fallback != nil {
 			fallbackRaw, fallbackErr := r.Broker.Run(ctx, model.Call{
 				Provider:        phaseCfg.Fallback.Provider,
@@ -367,7 +392,7 @@ func (r Runtime) resolvePhaseExecution(ctx context.Context, phaseCfg config.Phas
 	}
 }
 
-func (r Runtime) decideNext(ctx context.Context, routerModel config.ModelConfig, detail request.Detail, status Status, phases []config.PhaseConfig, handoff, latestResult string, artifacts []string, lastPhase, lastTaskState string, acceptanceFailed bool, executionRoot string) (router.Decision, error) {
+func (r Runtime) decideNext(ctx context.Context, routerModel config.ModelConfig, detail request.Detail, status Status, phases []config.PhaseConfig, handoff, latestResult string, artifacts []string, lastPhase, lastTaskState string, acceptanceFailed bool, executionRoot, gitSummary string) (router.Decision, error) {
 	if r.Broker == nil {
 		return router.Decision{}, fmt.Errorf("no broker configured")
 	}
@@ -382,6 +407,7 @@ func (r Runtime) decideNext(ctx context.Context, routerModel config.ModelConfig,
 		Handoff:          handoff,
 		LatestResult:     string(resultBytes),
 		ArtifactPaths:    artifacts,
+		GitSummary:       gitSummary,
 		LastPhase:        lastPhase,
 		LastTaskState:    lastTaskState,
 		AcceptanceFailed: acceptanceFailed,
@@ -403,6 +429,9 @@ func runAcceptance(ctx context.Context, executionRoot, phaseDir, outputFile stri
 		}
 		results = append(results, result)
 		if err != nil {
+			if ctx.Err() != nil {
+				return FinalResult{}, nil, ctx.Err()
+			}
 			taskState = "retryable_error"
 		}
 	}
@@ -494,14 +523,37 @@ func chooseAcceptance(cond bool, yes, no string) string {
 	return no
 }
 
-func buildPhasePrompt(detail request.Detail, phaseCfg config.PhaseConfig, status Status, paths layout.Layout) string {
+func buildPhasePrompt(detail request.Detail, phaseCfg config.PhaseConfig, status Status, paths layout.Layout, workingTreeSummary string) string {
 	var sections []string
 	sections = append(sections, "# orxtr2 phase")
 	sections = append(sections, fmt.Sprintf("Current phase: %s", phaseCfg.Name))
 	sections = append(sections, fmt.Sprintf("Purpose: %s", phaseCfg.Purpose))
 	sections = append(sections, fmt.Sprintf("Instructions: %s", phaseCfg.Instructions))
 	sections = append(sections, fmt.Sprintf("Required artifact: %s (return it in artifacts with this exact filename)", phaseCfg.OutputFile))
-	sections = append(sections, "", "Detail:", detail.RawRequest, "")
+	sections = append(sections, "", "## Goal", firstNonEmpty(detail.Goal, detail.RawRequest))
+	if len(detail.Tasks) > 0 {
+		sections = append(sections, "", "## Tasks")
+		for _, task := range detail.Tasks {
+			sections = append(sections, "- "+task)
+		}
+	}
+	if len(detail.DoneWhen) > 0 {
+		sections = append(sections, "", "## Done when")
+		for _, item := range detail.DoneWhen {
+			sections = append(sections, "- "+item)
+		}
+	}
+	if len(detail.Constraints.Forbidden) > 0 {
+		sections = append(sections, "", "## Forbidden")
+		for _, item := range detail.Constraints.Forbidden {
+			sections = append(sections, "- "+item)
+		}
+	}
+	sections = append(sections, "", "## Raw request", detail.RawRequest)
+	if strings.TrimSpace(workingTreeSummary) != "" {
+		sections = append(sections, "", "## Working tree changes", "```text", workingTreeSummary, "```")
+	}
+	sections = append(sections, "")
 	sections = append(sections, fmt.Sprintf("Status path: %s", paths.StatusPath))
 	if len(status.CompletedPhases) > 0 {
 		sections = append(sections, fmt.Sprintf("Handoff path: %s", paths.HandoffPath))
@@ -608,6 +660,20 @@ func (r Runtime) failRun(paths layout.Layout, status *Status, taskState string, 
 	return runErr
 }
 
+func (r Runtime) interruptRun(paths layout.Layout, status *Status, runErr error) error {
+	if status != nil {
+		now := r.now().Format(time.RFC3339)
+		status.RunState = "interrupted"
+		status.TaskState = "retryable_error"
+		status.Summary = "run interrupted: " + runErr.Error()
+		status.FinishedAt = now
+		status.UpdatedAt = now
+		status.Warnings = dedupe(status.Warnings)
+		_ = paths.WriteJSON(paths.StatusPath, status)
+	}
+	return runErr
+}
+
 func phaseWarnings(phaseCfg config.PhaseConfig, warnings []string) []string {
 	if phaseCfg.Mode == "inspect" {
 		return nil
@@ -630,6 +696,16 @@ func dedupe(items []string) []string {
 		out = append(out, item)
 	}
 	return out
+}
+
+func gitDiffStat(ctx context.Context, executionRoot string) string {
+	cmd := exec.CommandContext(ctx, "git", "diff", "--stat")
+	cmd.Dir = executionRoot
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
 }
 
 func resolveExecutionDir(root, relative string) string {
@@ -665,4 +741,4 @@ func questionsForFinal(decision router.Decision, result FinalResult) []string {
 	return nil
 }
 
-const finalSchema = `{"type":"object","additionalProperties":false,"properties":{"task_state":{"type":"string","enum":["done","needs_input","blocked","retryable_error"]},"summary_md":{"type":"string"},"next_action":{"type":"string"},"questions":{"type":"array","items":{"type":"string"}},"warnings":{"type":"array","items":{"type":"string"}},"artifacts":{"type":"object","additionalProperties":{"type":"string"}}},"required":["task_state","summary_md","next_action","questions","warnings"]}`
+const finalSchema = `{"type":"object","additionalProperties":false,"properties":{"task_state":{"type":"string","enum":["done","needs_input","blocked","retryable_error"]},"verdict":{"type":"string","enum":["clean","issues_found","partial"]},"summary_md":{"type":"string"},"next_action":{"type":"string"},"questions":{"type":"array","items":{"type":"string"}},"warnings":{"type":"array","items":{"type":"string"}},"artifacts":{"type":"object","additionalProperties":{"type":"string"}}},"required":["task_state","summary_md","next_action","questions","warnings"]}`

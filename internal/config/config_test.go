@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -30,8 +31,14 @@ func TestDefaultUsesSixPhaseCatalog(t *testing.T) {
 	if cfg.Phases[2].Model != "gpt-5.4-mini" {
 		t.Fatalf("check model = %q", cfg.Phases[2].Model)
 	}
+	if cfg.Phases[2].TimeoutSeconds != 0 {
+		t.Fatalf("check timeout = %d", cfg.Phases[2].TimeoutSeconds)
+	}
 	if cfg.Phases[3].Fallback == nil {
 		t.Fatalf("review fallback missing: review=%+v", cfg.Phases[3])
+	}
+	if !strings.Contains(cfg.Phases[2].Instructions, `Return verdict clean`) || !strings.Contains(cfg.Phases[3].Instructions, `Return verdict clean`) {
+		t.Fatalf("expected verdict instructions in check/review phases: check=%q review=%q", cfg.Phases[2].Instructions, cfg.Phases[3].Instructions)
 	}
 	if got := cfg.Acceptance.Commands; len(got) != 2 || got[0] != "go test ./..." || got[1] != "go build ./cmd/orxtr2" {
 		t.Fatalf("acceptance commands = %#v", got)
@@ -107,6 +114,14 @@ func TestLoadResolvedPrefersSampleWhenWorkspaceConfigMissing(t *testing.T) {
 func TestValidateRejectsBadFallback(t *testing.T) {
 	cfg := Default(t.TempDir())
 	cfg.Phases[0].Fallback = &ModelConfig{}
+	if err := Validate(cfg); err == nil {
+		t.Fatal("expected validation error")
+	}
+}
+
+func TestValidateRejectsNegativeTimeoutSeconds(t *testing.T) {
+	cfg := Default(t.TempDir())
+	cfg.Phases[0].TimeoutSeconds = -1
 	if err := Validate(cfg); err == nil {
 		t.Fatal("expected validation error")
 	}

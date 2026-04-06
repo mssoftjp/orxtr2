@@ -85,7 +85,7 @@ func Validate(decision Decision, phases []config.PhaseConfig, runs map[string]in
 	return nil
 }
 
-func Fallback(lastPhase string, lastTaskState string, phases []config.PhaseConfig, runs map[string]int, acceptanceFailed bool) Decision {
+func Fallback(lastPhase string, lastTaskState string, lastVerdict string, phases []config.PhaseConfig, runs map[string]int, acceptanceFailed bool) Decision {
 	switch {
 	case lastPhase == "acceptance" && acceptanceFailed:
 		if next, ok := nextRunnablePhase(phases, runs, "implement"); ok {
@@ -104,7 +104,7 @@ func Fallback(lastPhase string, lastTaskState string, phases []config.PhaseConfi
 			Source:     "fallback",
 		}
 	}
-	if decision, ok := Deterministic(lastPhase, lastTaskState, phases, runs); ok {
+	if decision, ok := Deterministic(lastPhase, lastTaskState, lastVerdict, phases, runs); ok {
 		decision.Source = "deterministic"
 		return decision
 	}
@@ -116,7 +116,7 @@ func Fallback(lastPhase string, lastTaskState string, phases []config.PhaseConfi
 	}
 }
 
-func Deterministic(lastPhase string, lastTaskState string, phases []config.PhaseConfig, runs map[string]int) (Decision, bool) {
+func Deterministic(lastPhase string, lastTaskState string, lastVerdict string, phases []config.PhaseConfig, runs map[string]int) (Decision, bool) {
 	switch lastTaskState {
 	case "needs_input":
 		return Decision{Decision: "needs_input", Reason: "the latest phase explicitly requested user input", ReasonCode: "terminal_needs_input"}, true
@@ -132,6 +132,30 @@ func Deterministic(lastPhase string, lastTaskState string, phases []config.Phase
 	}
 	if lastTaskState != "done" {
 		return Decision{}, false
+	}
+	if strings.HasPrefix(lastPhase, "review") {
+		switch strings.TrimSpace(lastVerdict) {
+		case "clean":
+			if next, ok := nextRunnableNonFixPhaseAfter(lastPhase, phases, runs); ok {
+				return Decision{
+					Decision:   "continue",
+					NextPhase:  next,
+					Reason:     "review found no actionable issues; skip fix and continue to the next non-fix phase",
+					ReasonCode: "review_clean_skip_fix",
+				}, true
+			}
+			return Decision{Decision: "done", Reason: "review found no actionable issues and there is no later non-fix phase to run", ReasonCode: "review_clean_complete"}, true
+		case "issues_found":
+			if next, ok := nextRunnablePhaseAfterMatching(phases, runs, lastPhase, isFixPhase); ok {
+				return Decision{
+					Decision:   "continue",
+					NextPhase:  next,
+					Reason:     "review found actionable issues; continue to the nearest later fix phase",
+					ReasonCode: "review_to_fix",
+				}, true
+			}
+			return Decision{Decision: "blocked", Reason: "review found actionable issues but no downstream fix phase is available", ReasonCode: "review_fix_missing"}, true
+		}
 	}
 	if lastPhase == "acceptance" {
 		return Decision{Decision: "done", Reason: "acceptance succeeded; finish the run", ReasonCode: "acceptance_complete"}, true
@@ -188,6 +212,12 @@ func nextRunnablePhaseAfterMatching(phases []config.PhaseConfig, runs map[string
 		return phase.Name, true
 	}
 	return "", false
+}
+
+func nextRunnableNonFixPhaseAfter(after string, phases []config.PhaseConfig, runs map[string]int) (string, bool) {
+	return nextRunnablePhaseAfterMatching(phases, runs, after, func(phase config.PhaseConfig) bool {
+		return !isFixPhase(phase)
+	})
 }
 
 func isVerificationPhase(name string) bool {

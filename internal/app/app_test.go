@@ -577,6 +577,7 @@ func TestShowStatusJSONKeepsStableCurrentRunShapeAcrossStates(t *testing.T) {
 	}
 	cases := []phase.Status{
 		{RunState: "running", TaskState: "", CurrentPhase: "implement", PhaseIndex: 2, TotalPhases: 6, StartedAt: "2026-04-06T09:00:00Z", UpdatedAt: "2026-04-06T09:01:00Z", PhaseRuns: map[string]int{"implement": 1}},
+		{RunState: "interrupted", TaskState: "retryable_error", CurrentPhase: "review", PhaseIndex: 4, TotalPhases: 6, StartedAt: "2026-04-06T09:00:00Z", UpdatedAt: "2026-04-06T09:01:30Z", FinishedAt: "2026-04-06T09:01:30Z", CompletedPhases: []string{"plan", "implement", "check"}},
 		{RunState: "finished", TaskState: "retryable_error", CurrentPhase: "acceptance", PhaseIndex: 6, TotalPhases: 6, StartedAt: "2026-04-06T09:00:00Z", UpdatedAt: "2026-04-06T09:02:00Z", FinishedAt: "2026-04-06T09:02:00Z", CompletedPhases: []string{"plan", "implement", "check", "review", "fix"}},
 		{RunState: "finished", TaskState: "done", CurrentPhase: "acceptance", PhaseIndex: 6, TotalPhases: 6, StartedAt: "2026-04-06T09:00:00Z", UpdatedAt: "2026-04-06T09:03:00Z", FinishedAt: "2026-04-06T09:03:00Z", CompletedPhases: []string{"plan", "implement", "check", "review", "fix", "acceptance"}},
 	}

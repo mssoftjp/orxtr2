@@ -23,17 +23,18 @@ type ModelConfig struct {
 }
 
 type PhaseConfig struct {
-	Name         string       `json:"name"`
-	Kind         string       `json:"kind"`
-	Mode         string       `json:"mode"`
-	Provider     string       `json:"provider,omitempty"`
-	Model        string       `json:"model,omitempty"`
-	Effort       string       `json:"effort,omitempty"`
-	Fallback     *ModelConfig `json:"fallback,omitempty"`
-	Purpose      string       `json:"purpose"`
-	Instructions string       `json:"instructions"`
-	OutputFile   string       `json:"output_file"`
-	MaxRuns      int          `json:"max_runs"`
+	Name           string       `json:"name"`
+	Kind           string       `json:"kind"`
+	Mode           string       `json:"mode"`
+	Provider       string       `json:"provider,omitempty"`
+	Model          string       `json:"model,omitempty"`
+	Effort         string       `json:"effort,omitempty"`
+	Fallback       *ModelConfig `json:"fallback,omitempty"`
+	Purpose        string       `json:"purpose"`
+	Instructions   string       `json:"instructions"`
+	OutputFile     string       `json:"output_file"`
+	MaxRuns        int          `json:"max_runs"`
+	TimeoutSeconds int          `json:"timeout_seconds,omitempty"`
 }
 
 type WorktreeConfig struct {
@@ -92,8 +93,8 @@ func defaultPhases() []PhaseConfig {
 	return []PhaseConfig{
 		{Name: "plan", Kind: "agent", Mode: "inspect", Provider: "claude", Model: "claude-opus-4-6", Effort: "high", Fallback: &ModelConfig{Provider: "codex", Model: "gpt-5.4", Effort: "high"}, Purpose: "Shape the approach", Instructions: "Review the request, constraints, target files, and verification needs. Produce an execution plan that matches the original requirement intent.", OutputFile: "plan.md", MaxRuns: 1},
 		{Name: "implement", Kind: "agent", Mode: "mutate", Provider: "codex", Model: "gpt-5.4", Effort: "medium", Purpose: "Implement the change", Instructions: "Implement the requested behavior, update docs and tests as needed, and summarize the concrete changes.", OutputFile: "implement.md", MaxRuns: 3},
-		{Name: "check", Kind: "agent", Mode: "inspect", Provider: "codex", Model: "gpt-5.4-mini", Effort: "medium", Purpose: "Run a lightweight verification pass", Instructions: "Perform a lightweight verification pass, focusing on obvious defects, missing updates, and whether the change is ready for deeper review.", OutputFile: "check.md", MaxRuns: 2},
-		{Name: "review", Kind: "agent", Mode: "inspect", Provider: "claude", Model: "claude-opus-4-6", Effort: "high", Fallback: &ModelConfig{Provider: "codex", Model: "gpt-5.4", Effort: "high"}, Purpose: "Review the result", Instructions: "Review the current changes with a bug, regression, and missing-test focus. Keep it concise and actionable.", OutputFile: "review.md", MaxRuns: 2},
+		{Name: "check", Kind: "agent", Mode: "inspect", Provider: "codex", Model: "gpt-5.4-mini", Effort: "medium", Purpose: "Run a lightweight verification pass", Instructions: "Perform a lightweight verification pass, focusing on obvious defects, missing updates, and whether the change is ready for deeper review. Return verdict clean if no actionable issues were found, issues_found if actionable problems exist, or partial if the inspection is incomplete or uncertain.", OutputFile: "check.md", MaxRuns: 2},
+		{Name: "review", Kind: "agent", Mode: "inspect", Provider: "claude", Model: "claude-opus-4-6", Effort: "high", Fallback: &ModelConfig{Provider: "codex", Model: "gpt-5.4", Effort: "high"}, Purpose: "Review the result", Instructions: "Review the current changes with a bug, regression, and missing-test focus. Keep it concise and actionable. Return verdict clean if no actionable issues were found, issues_found if actionable problems exist, or partial if the inspection is incomplete or uncertain.", OutputFile: "review.md", MaxRuns: 2},
 		{Name: "fix", Kind: "agent", Mode: "mutate", Provider: "codex", Model: "gpt-5.4", Effort: "medium", Purpose: "Address review findings", Instructions: "Address issues found during check or review, update verification as needed, and summarize what changed.", OutputFile: "fix.md", MaxRuns: 2},
 		{Name: "acceptance", Kind: "command", Mode: "command", Purpose: "Run acceptance commands", Instructions: "Run the configured acceptance commands in the execution root.", OutputFile: "acceptance.md", MaxRuns: 2},
 	}
@@ -272,6 +273,9 @@ func Validate(cfg Config) error {
 		}
 		if phase.MaxRuns <= 0 {
 			return fmt.Errorf("phase %q max_runs must be positive", phase.Name)
+		}
+		if phase.TimeoutSeconds < 0 {
+			return fmt.Errorf("phase %q timeout_seconds must be non-negative", phase.Name)
 		}
 	}
 	return nil

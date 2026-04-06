@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mssoftjp/orxtr2/internal/config"
 	"github.com/mssoftjp/orxtr2/internal/layout"
@@ -573,9 +574,239 @@ func TestBuildPhasePromptSkipsHandoffOnFirstPhase(t *testing.T) {
 		Purpose:      "Shape the approach",
 		Instructions: "Plan the work",
 		OutputFile:   "plan.md",
-	}, Status{}, layout.New("/repo"))
+	}, Status{}, layout.New("/repo"), "")
 	if strings.Contains(prompt, "Handoff path:") {
 		t.Fatalf("prompt should not mention handoff on first phase:\n%s", prompt)
+	}
+}
+
+func TestBuildPhasePromptIncludesStructuredDetailAndDiff(t *testing.T) {
+	prompt := buildPhasePrompt(request.Detail{
+		Goal:        "Ship the fix",
+		Tasks:       []string{"update code", "add tests"},
+		DoneWhen:    []string{"tests pass"},
+		RawRequest:  "please fix it",
+		Constraints: request.ConstraintSet{Forbidden: []string{"do not add dependencies"}},
+	}, config.PhaseConfig{
+		Name:         "review",
+		Purpose:      "Review the result",
+		Instructions: "Review the change",
+		OutputFile:   "review.md",
+	}, Status{CompletedPhases: []string{"plan"}}, layout.New("/repo"), "main.go | 2 ++")
+	for _, want := range []string{
+		"## Goal",
+		"Ship the fix",
+		"## Tasks",
+		"- update code",
+		"## Done when",
+		"- tests pass",
+		"## Forbidden",
+		"- do not add dependencies",
+		"## Raw request",
+		"please fix it",
+		"## Working tree changes",
+		"main.go | 2 ++",
+		"Handoff path:",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("prompt missing %q:\n%s", want, prompt)
+		}
+	}
+}
+
+func TestGitDiffStatReturnsWorkingTreeSummary(t *testing.T) {
+	root := initGitRepo(t)
+	writeFile(t, filepath.Join(root, "main.go"), "package main\nfunc main() { println(\"changed\") }\n")
+	diff := gitDiffStat(context.Background(), root)
+	if diff == "" || !strings.Contains(diff, "main.go") {
+		t.Fatalf("diff = %q", diff)
+	}
+}
+
+func TestRuntimeRunMarksInterruptedOnContextCancel(t *testing.T) {
+	root := t.TempDir()
+	cfg := config.Default(root)
+	cfg.Phases = cfg.Phases[:1]
+	broker := &contextAwareBlockingBroker{phaseStarted: make(chan struct{})}
+	rt := Runtime{Broker: broker}
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := rt.Run(ctx, RunOptions{
+			Request:       "## Goal\nImplement\n\n## Tasks\n- code\n\n## Done When\n- tests pass\n",
+			RequestSource: "inline",
+			Config:        cfg,
+			Workspace: workspace.Info{
+				Root:          root,
+				InvocationCWD: root,
+			},
+			Layout:       layout.New(root),
+			ProviderHint: "codex",
+			WorktreeMode: "off",
+		})
+		errCh <- err
+	}()
+	<-broker.phaseStarted
+	cancel()
+	if err := <-errCh; err == nil {
+		t.Fatal("expected interruption error")
+	}
+	data, err := os.ReadFile(filepath.Join(root, ".orxtr2", "current", "status.json"))
+	if err != nil {
+		t.Fatalf("ReadFile(status): %v", err)
+	}
+	var status Status
+	if err := json.Unmarshal(data, &status); err != nil {
+		t.Fatalf("Unmarshal(status): %v", err)
+	}
+	if status.RunState != "interrupted" || status.TaskState != "retryable_error" || !strings.Contains(status.Summary, "run interrupted:") {
+		t.Fatalf("status = %+v", status)
+	}
+}
+
+func TestRuntimeRunMarksTimedOutPhaseAsRetryableError(t *testing.T) {
+	root := t.TempDir()
+	cfg := config.Default(root)
+	cfg.Phases = cfg.Phases[:1]
+	cfg.Phases[0].TimeoutSeconds = 1
+	broker := &contextAwareBlockingBroker{phaseStarted: make(chan struct{})}
+	rt := Runtime{Broker: broker}
+	_, err := rt.Run(context.Background(), RunOptions{
+		Request:       "## Goal\nImplement\n\n## Tasks\n- code\n\n## Done When\n- tests pass\n",
+		RequestSource: "inline",
+		Config:        cfg,
+		Workspace: workspace.Info{
+			Root:          root,
+			InvocationCWD: root,
+		},
+		Layout:       layout.New(root),
+		ProviderHint: "codex",
+		WorktreeMode: "off",
+	})
+	if err == nil {
+		t.Fatal("expected timeout error")
+	}
+	data, readErr := os.ReadFile(filepath.Join(root, ".orxtr2", "current", "status.json"))
+	if readErr != nil {
+		t.Fatalf("ReadFile(status): %v", readErr)
+	}
+	var status Status
+	if err := json.Unmarshal(data, &status); err != nil {
+		t.Fatalf("Unmarshal(status): %v", err)
+	}
+	if status.RunState != "finished" || status.TaskState != "retryable_error" || !strings.Contains(status.Summary, "timed out after 1s") {
+		t.Fatalf("status = %+v", status)
+	}
+}
+
+func TestRunAcceptanceHonorsContextTimeout(t *testing.T) {
+	root := t.TempDir()
+	phaseDir := filepath.Join(root, "phase")
+	if err := os.MkdirAll(phaseDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	result, _, err := runAcceptance(ctx, root, phaseDir, "acceptance.md", []string{"sleep 1"}, "timed command")
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("runAcceptance error = %v", err)
+	}
+	if result.TaskState != "" || result.SummaryMD != "" || result.NextAction != "" || len(result.Questions) != 0 || len(result.Warnings) != 0 || len(result.Artifacts) != 0 || result.Verdict != "" {
+		t.Fatalf("result = %+v, want zero value", result)
+	}
+}
+
+func TestRuntimeRunMarksTimedOutAcceptancePhaseAsRetryableError(t *testing.T) {
+	root := t.TempDir()
+	cfg := config.Default(root)
+	cfg.Phases = []config.PhaseConfig{{
+		Name:           "acceptance",
+		Kind:           "command",
+		Mode:           "command",
+		Purpose:        "Run acceptance commands",
+		Instructions:   "Run acceptance commands in the execution root.",
+		OutputFile:     "acceptance.md",
+		MaxRuns:        1,
+		TimeoutSeconds: 1,
+	}}
+	cfg.Acceptance.Commands = []string{"sleep 2"}
+	cfg.Acceptance.Heuristic = "command timeout test"
+	rt := Runtime{}
+	_, err := rt.Run(context.Background(), RunOptions{
+		Request:       "Goal: verify timeout",
+		RequestSource: "inline",
+		Config:        cfg,
+		Workspace: workspace.Info{
+			Root:          root,
+			InvocationCWD: root,
+		},
+		Layout:       layout.New(root),
+		ProviderHint: "codex",
+		WorktreeMode: "off",
+	})
+	if err == nil {
+		t.Fatal("expected timeout error")
+	}
+	data, readErr := os.ReadFile(filepath.Join(root, ".orxtr2", "current", "status.json"))
+	if readErr != nil {
+		t.Fatalf("ReadFile(status): %v", readErr)
+	}
+	var status Status
+	if err := json.Unmarshal(data, &status); err != nil {
+		t.Fatalf("Unmarshal(status): %v", err)
+	}
+	if status.RunState != "finished" || status.TaskState != "retryable_error" || !strings.Contains(status.Summary, "timed out after 1s") {
+		t.Fatalf("status = %+v", status)
+	}
+}
+
+func TestRuntimeRunMarksInterruptedAcceptancePhaseOnContextCancel(t *testing.T) {
+	root := t.TempDir()
+	cfg := config.Default(root)
+	cfg.Phases = []config.PhaseConfig{{
+		Name:         "acceptance",
+		Kind:         "command",
+		Mode:         "command",
+		Purpose:      "Run acceptance commands",
+		Instructions: "Run acceptance commands in the execution root.",
+		OutputFile:   "acceptance.md",
+		MaxRuns:      1,
+	}}
+	cfg.Acceptance.Commands = []string{"sleep 30"}
+	cfg.Acceptance.Heuristic = "command interrupt test"
+	rt := Runtime{}
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := rt.Run(ctx, RunOptions{
+			Request:       "Goal: verify interrupt",
+			RequestSource: "inline",
+			Config:        cfg,
+			Workspace: workspace.Info{
+				Root:          root,
+				InvocationCWD: root,
+			},
+			Layout:       layout.New(root),
+			ProviderHint: "codex",
+			WorktreeMode: "off",
+		})
+		errCh <- err
+	}()
+	time.Sleep(100 * time.Millisecond)
+	cancel()
+	if err := <-errCh; err == nil {
+		t.Fatal("expected interruption error")
+	}
+	data, readErr := os.ReadFile(filepath.Join(root, ".orxtr2", "current", "status.json"))
+	if readErr != nil {
+		t.Fatalf("ReadFile(status): %v", readErr)
+	}
+	var status Status
+	if err := json.Unmarshal(data, &status); err != nil {
+		t.Fatalf("Unmarshal(status): %v", err)
+	}
+	if status.RunState != "interrupted" || status.TaskState != "retryable_error" || !strings.Contains(status.Summary, "run interrupted:") {
+		t.Fatalf("status = %+v", status)
 	}
 }
 
@@ -654,6 +885,24 @@ func (b *blockingPhaseBroker) Run(_ context.Context, call model.Call) (json.RawM
 	close(b.phaseStarted)
 	<-b.releasePhase
 	return json.RawMessage(`{"task_state":"done","summary_md":"plan done","next_action":"none","questions":[],"warnings":[],"artifacts":{"plan.md":"# plan\n"}}`), nil
+}
+
+type contextAwareBlockingBroker struct {
+	phaseStarted chan struct{}
+}
+
+func (b *contextAwareBlockingBroker) Check(context.Context, string) error { return nil }
+
+func (b *contextAwareBlockingBroker) Run(ctx context.Context, call model.Call) (json.RawMessage, error) {
+	if strings.Contains(call.SchemaJSON, `"done_when"`) {
+		return json.RawMessage(`{"goal":"goal","tasks":["task"],"done_when":["done"],"notes":[]}`), nil
+	}
+	if strings.Contains(call.SchemaJSON, `"decision"`) {
+		return json.RawMessage(`{"decision":"done","next_phase":"","reason":"complete","questions":[]}`), nil
+	}
+	close(b.phaseStarted)
+	<-ctx.Done()
+	return nil, ctx.Err()
 }
 
 type compilerErrorBroker struct{}
