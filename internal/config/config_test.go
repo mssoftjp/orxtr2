@@ -115,6 +115,21 @@ func TestValidateRejectsBadFallback(t *testing.T) {
 	}
 }
 
+func TestApplyDefaultsPreservesPartialModelOverrides(t *testing.T) {
+	root := t.TempDir()
+	cfg := Config{
+		Compiler: ModelConfig{Model: "custom-compiler"},
+		Router:   ModelConfig{Effort: "medium"},
+	}
+	applyDefaults(&cfg, root)
+	if cfg.Compiler.Provider != "codex" || cfg.Compiler.Model != "custom-compiler" || cfg.Compiler.Effort != "high" {
+		t.Fatalf("compiler = %+v", cfg.Compiler)
+	}
+	if cfg.Router.Provider != "codex" || cfg.Router.Model != "gpt-5.4" || cfg.Router.Effort != "medium" {
+		t.Fatalf("router = %+v", cfg.Router)
+	}
+}
+
 func TestCheckedInConfigMatchesDefault(t *testing.T) {
 	root, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {

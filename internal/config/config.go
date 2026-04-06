@@ -303,10 +303,22 @@ func applyDefaults(cfg *Config, workspaceRoot string) {
 		cfg.DefaultProvider = def.DefaultProvider
 	}
 	if strings.TrimSpace(cfg.Compiler.Provider) == "" {
-		cfg.Compiler = def.Compiler
+		cfg.Compiler.Provider = def.Compiler.Provider
+	}
+	if strings.TrimSpace(cfg.Compiler.Model) == "" {
+		cfg.Compiler.Model = def.Compiler.Model
+	}
+	if strings.TrimSpace(cfg.Compiler.Effort) == "" {
+		cfg.Compiler.Effort = def.Compiler.Effort
 	}
 	if strings.TrimSpace(cfg.Router.Provider) == "" {
-		cfg.Router = def.Router
+		cfg.Router.Provider = def.Router.Provider
+	}
+	if strings.TrimSpace(cfg.Router.Model) == "" {
+		cfg.Router.Model = def.Router.Model
+	}
+	if strings.TrimSpace(cfg.Router.Effort) == "" {
+		cfg.Router.Effort = def.Router.Effort
 	}
 	if strings.TrimSpace(cfg.Worktree.BranchPrefix) == "" {
 		cfg.Worktree.BranchPrefix = def.Worktree.BranchPrefix

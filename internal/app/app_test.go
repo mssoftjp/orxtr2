@@ -28,6 +28,23 @@ func (brokerStub) Run(context.Context, model.Call) (json.RawMessage, error) {
 	return nil, errors.New("unexpected run")
 }
 
+type countingBrokerStub struct {
+	checkErr map[string]error
+	counts   map[string]int
+}
+
+func (b *countingBrokerStub) Check(_ context.Context, provider string) error {
+	if b.counts == nil {
+		b.counts = map[string]int{}
+	}
+	b.counts[provider]++
+	return b.checkErr[provider]
+}
+
+func (*countingBrokerStub) Run(context.Context, model.Call) (json.RawMessage, error) {
+	return nil, errors.New("unexpected run")
+}
+
 func TestDoctorPrefersPrimaryCodexProvider(t *testing.T) {
 	root := t.TempDir()
 	oldwd, _ := os.Getwd()
@@ -70,6 +87,89 @@ func TestDoctorPrefersPrimaryCodexProvider(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Fatalf("doctor output missing %q:\n%s", want, out)
 		}
+	}
+}
+
+func TestDoctorChecksEachProviderOnceAcrossViews(t *testing.T) {
+	root := t.TempDir()
+	oldwd, _ := os.Getwd()
+	t.Cleanup(func() { _ = os.Chdir(oldwd) })
+	if err := os.Chdir(root); err != nil {
+		t.Fatalf("Chdir: %v", err)
+	}
+	cfg := config.Default(root)
+	if err := os.MkdirAll(filepath.Join(root, ".orxtr2"), 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		t.Fatalf("MarshalIndent: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".orxtr2", "config.json"), append(data, '\n'), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	broker := &countingBrokerStub{checkErr: map[string]error{"codex": nil, "claude": errors.New("unavailable")}}
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+	code := App{Broker: broker}.runDoctor(context.Background(), nil, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("doctor exit = %d stderr=%s", code, stderr.String())
+	}
+	if broker.counts["codex"] != 1 || broker.counts["claude"] != 1 {
+		t.Fatalf("provider checks = %#v", broker.counts)
+	}
+}
+
+func TestOverrideProviderConfigUsesCompatibleProfiles(t *testing.T) {
+	root := t.TempDir()
+	cfg := config.Default(root)
+	overridden := overrideProviderConfig(cfg, root, "claude")
+	if overridden.DefaultProvider != "claude" {
+		t.Fatalf("default provider = %q", overridden.DefaultProvider)
+	}
+	if overridden.Compiler.Provider != "claude" || overridden.Compiler.Model != "claude-opus-4-6" || overridden.Compiler.Effort != "high" {
+		t.Fatalf("compiler = %+v", overridden.Compiler)
+	}
+	if overridden.Router.Provider != "claude" || overridden.Router.Model != "claude-opus-4-6" || overridden.Router.Effort != "high" {
+		t.Fatalf("router = %+v", overridden.Router)
+	}
+	for _, phaseCfg := range overridden.Phases {
+		if phaseCfg.Kind != "agent" {
+			continue
+		}
+		if phaseCfg.Provider != "claude" {
+			t.Fatalf("phase %s provider = %q", phaseCfg.Name, phaseCfg.Provider)
+		}
+		if strings.HasPrefix(phaseCfg.Model, "gpt-") {
+			t.Fatalf("phase %s still uses codex model %q", phaseCfg.Name, phaseCfg.Model)
+		}
+		if phaseCfg.Fallback != nil {
+			t.Fatalf("phase %s fallback should be cleared: %+v", phaseCfg.Name, phaseCfg.Fallback)
+		}
+	}
+	if overridden.Phases[2].Effort != "medium" {
+		t.Fatalf("implement effort = %q", overridden.Phases[2].Effort)
+	}
+}
+
+func TestOverrideProviderConfigPromotesFallbackProfiles(t *testing.T) {
+	root := t.TempDir()
+	cfg := config.Default(root)
+	overridden := overrideProviderConfig(cfg, root, "codex")
+	for _, phaseName := range []string{"plan1", "review", "review2"} {
+		var got config.PhaseConfig
+		for _, phaseCfg := range overridden.Phases {
+			if phaseCfg.Name == phaseName {
+				got = phaseCfg
+				break
+			}
+		}
+		if got.Provider != "codex" || got.Model != "gpt-5.4" || got.Effort != "high" || got.Fallback != nil {
+			t.Fatalf("%s override = %+v", phaseName, got)
+		}
+	}
+	if overridden.Phases[3].Model != "gpt-5.4-mini" {
+		t.Fatalf("check model = %q", overridden.Phases[3].Model)
 	}
 }
 

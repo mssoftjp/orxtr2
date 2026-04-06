@@ -182,15 +182,7 @@ func (a App) runRun(ctx context.Context, args []string, stdout, stderr io.Writer
 		return 1
 	}
 	if *providerOverride != "" {
-		cfg.DefaultProvider = *providerOverride
-		cfg.Compiler.Provider = *providerOverride
-		cfg.Router.Provider = *providerOverride
-		for i := range cfg.Phases {
-			if cfg.Phases[i].Kind == "agent" {
-				cfg.Phases[i].Provider = *providerOverride
-				cfg.Phases[i].Fallback = nil
-			}
-		}
+		cfg = overrideProviderConfig(cfg, ws.Root, *providerOverride)
 	}
 	rt := phase.Runtime{Broker: a.Broker}
 	result, err := rt.Run(ctx, phase.RunOptions{
@@ -338,6 +330,138 @@ func loadRequest(args []string, requestFile string) (string, string, error) {
 		return "", "", errors.New("request text or -f is required")
 	}
 	return strings.Join(args, " "), "inline", nil
+}
+
+func overrideProviderConfig(cfg config.Config, workspaceRoot, providerName string) config.Config {
+	providerName = strings.TrimSpace(providerName)
+	if providerName == "" {
+		return cfg
+	}
+	defaultCfg := config.Default(workspaceRoot)
+	defaultPhases := make(map[string]config.PhaseConfig, len(defaultCfg.Phases))
+	for _, phaseCfg := range config.ResolvePhases(defaultCfg) {
+		defaultPhases[phaseCfg.Name] = phaseCfg
+	}
+	cfg.DefaultProvider = providerName
+	cfg.Compiler = selectProviderModel(providerName, "inspect", cfg.Compiler, defaultCfg.Compiler)
+	cfg.Router = selectProviderModel(providerName, "inspect", cfg.Router, defaultCfg.Router)
+	for i := range cfg.Phases {
+		if cfg.Phases[i].Kind != "agent" {
+			continue
+		}
+		cfg.Phases[i] = overridePhaseProvider(cfg.Phases[i], defaultPhases[cfg.Phases[i].Name], providerName)
+	}
+	return cfg
+}
+
+func overridePhaseProvider(phaseCfg, defaults config.PhaseConfig, providerName string) config.PhaseConfig {
+	selected := selectProviderModel(
+		providerName,
+		phaseCfg.Mode,
+		config.ModelConfig{Provider: phaseCfg.Provider, Model: phaseCfg.Model, Effort: phaseCfg.Effort},
+		derefModelConfig(phaseCfg.Fallback),
+		config.ModelConfig{Provider: defaults.Provider, Model: defaults.Model, Effort: defaults.Effort},
+		derefModelConfig(defaults.Fallback),
+	)
+	phaseCfg.Provider = selected.Provider
+	phaseCfg.Model = selected.Model
+	phaseCfg.Effort = selected.Effort
+	phaseCfg.Fallback = nil
+	return phaseCfg
+}
+
+func selectProviderModel(providerName, mode string, candidates ...config.ModelConfig) config.ModelConfig {
+	providerName = strings.TrimSpace(providerName)
+	if providerName == "" {
+		return firstModelConfig(candidates...)
+	}
+	for _, candidate := range candidates {
+		if !sameProvider(candidate.Provider, providerName) {
+			continue
+		}
+		return config.ModelConfig{
+			Provider: providerName,
+			Model:    firstOrNonEmptyModel(candidate.Model, providerName, mode),
+			Effort:   firstOrNonEmptyEffort(candidate.Effort, mode),
+		}
+	}
+	baseline := providerBaseline(providerName, mode, firstEffort(candidates...))
+	if strings.TrimSpace(baseline.Model) != "" {
+		return baseline
+	}
+	return config.ModelConfig{
+		Provider: providerName,
+		Model:    firstModel(candidates...),
+		Effort:   firstOrNonEmptyEffort(firstEffort(candidates...), mode),
+	}
+}
+
+func providerBaseline(providerName, mode, effort string) config.ModelConfig {
+	effort = firstOrNonEmptyEffort(effort, mode)
+	switch strings.TrimSpace(providerName) {
+	case "codex":
+		return config.ModelConfig{Provider: "codex", Model: "gpt-5.4", Effort: effort}
+	case "claude":
+		return config.ModelConfig{Provider: "claude", Model: "claude-opus-4-6", Effort: effort}
+	default:
+		return config.ModelConfig{Provider: strings.TrimSpace(providerName), Effort: effort}
+	}
+}
+
+func firstOrNonEmptyModel(model, providerName, mode string) string {
+	if strings.TrimSpace(model) != "" {
+		return model
+	}
+	return providerBaseline(providerName, mode, "").Model
+}
+
+func firstOrNonEmptyEffort(effort, mode string) string {
+	if strings.TrimSpace(effort) != "" {
+		return effort
+	}
+	if strings.TrimSpace(mode) == "mutate" {
+		return "medium"
+	}
+	return "high"
+}
+
+func firstModelConfig(candidates ...config.ModelConfig) config.ModelConfig {
+	for _, candidate := range candidates {
+		if strings.TrimSpace(candidate.Provider) == "" && strings.TrimSpace(candidate.Model) == "" && strings.TrimSpace(candidate.Effort) == "" {
+			continue
+		}
+		return candidate
+	}
+	return config.ModelConfig{}
+}
+
+func firstModel(candidates ...config.ModelConfig) string {
+	for _, candidate := range candidates {
+		if strings.TrimSpace(candidate.Model) != "" {
+			return candidate.Model
+		}
+	}
+	return ""
+}
+
+func firstEffort(candidates ...config.ModelConfig) string {
+	for _, candidate := range candidates {
+		if strings.TrimSpace(candidate.Effort) != "" {
+			return candidate.Effort
+		}
+	}
+	return ""
+}
+
+func derefModelConfig(cfg *config.ModelConfig) config.ModelConfig {
+	if cfg == nil {
+		return config.ModelConfig{}
+	}
+	return *cfg
+}
+
+func sameProvider(left, right string) bool {
+	return strings.TrimSpace(left) == strings.TrimSpace(right)
 }
 
 func printFile(stdout, stderr io.Writer, path string) int {
@@ -554,6 +678,11 @@ type routerReport struct {
 }
 
 func (a App) doctorReport(ctx context.Context, ws workspace.Info, cfg config.Config, source config.Source, cfgErr error, phases []config.PhaseConfig, status *phase.Status, wt *phaseWorktreeInfo, l layout.Layout) doctorReport {
+	statuses := a.providerStatuses(ctx, cfg, phases)
+	statusByProvider := make(map[string]provider.Status, len(statuses))
+	for _, status := range statuses {
+		statusByProvider[status.Provider] = status
+	}
 	return doctorReport{
 		Version:          1,
 		WorkspaceRoot:    ws.Root,
@@ -563,8 +692,8 @@ func (a App) doctorReport(ctx context.Context, ws workspace.Info, cfg config.Con
 		ConfigSamplePath: config.SamplePath(ws.Root),
 		GitRepo:          ws.IsGitRepo,
 		Flow:             phaseNames(phases),
-		ProviderHealth:   a.providerStatuses(ctx, cfg, phases),
-		PhaseProviders:   a.phaseProviderViews(ctx, phases),
+		ProviderHealth:   statuses,
+		PhaseProviders:   a.phaseProviderViews(phases, statusByProvider),
 		CurrentRun:       newCurrentRunView(l.StatusPath, status),
 		Worktree:         worktreeView(wt, ws, cfg),
 		Backup:           l.DescribeBackup(),
@@ -601,7 +730,7 @@ func (a App) providerStatuses(ctx context.Context, cfg config.Config, phases []c
 	return statuses
 }
 
-func (a App) phaseProviderViews(ctx context.Context, phases []config.PhaseConfig) []phaseProviderView {
+func (a App) phaseProviderViews(phases []config.PhaseConfig, statuses map[string]provider.Status) []phaseProviderView {
 	views := make([]phaseProviderView, 0, len(phases))
 	for _, phaseCfg := range phases {
 		if phaseCfg.Kind != "agent" {
@@ -617,27 +746,29 @@ func (a App) phaseProviderViews(ctx context.Context, phases []config.PhaseConfig
 			},
 			Fallback: phaseCfg.Fallback,
 		}
-		if err := a.Broker.Check(ctx, phaseCfg.Provider); err == nil {
+		primaryStatus := statuses[phaseCfg.Provider]
+		if primaryStatus.OK {
 			view.SelectedProvider = phaseCfg.Provider
 			view.Resolution = "preferred_ready"
 		} else if phaseCfg.Fallback != nil {
-			view.DiagnosticSummary = provider.HumanStatus(provider.StatusFromError(err))
-			if fallbackErr := a.Broker.Check(ctx, phaseCfg.Fallback.Provider); fallbackErr == nil {
+			view.DiagnosticSummary = provider.HumanStatus(primaryStatus)
+			fallbackStatus := statuses[phaseCfg.Fallback.Provider]
+			if fallbackStatus.OK {
 				view.SelectedProvider = phaseCfg.Fallback.Provider
 				view.Resolution = "fallback_ready"
 			} else {
 				view.SelectedProvider = phaseCfg.Provider
 				view.Resolution = "unavailable"
 				if view.DiagnosticSummary == "" {
-					view.DiagnosticSummary = provider.HumanStatus(provider.StatusFromError(fallbackErr))
+					view.DiagnosticSummary = provider.HumanStatus(fallbackStatus)
 				} else {
-					view.DiagnosticSummary += "; fallback " + phaseCfg.Fallback.Provider + ": " + provider.HumanStatus(provider.StatusFromError(fallbackErr))
+					view.DiagnosticSummary += "; fallback " + phaseCfg.Fallback.Provider + ": " + provider.HumanStatus(fallbackStatus)
 				}
 			}
 		} else {
 			view.SelectedProvider = phaseCfg.Provider
 			view.Resolution = "unavailable"
-			view.DiagnosticSummary = provider.HumanStatus(provider.StatusFromError(err))
+			view.DiagnosticSummary = provider.HumanStatus(primaryStatus)
 		}
 		views = append(views, view)
 	}
