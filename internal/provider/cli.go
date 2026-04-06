@@ -194,6 +194,9 @@ func (CLIBroker) Run(ctx context.Context, call model.Call) (json.RawMessage, err
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
+		if recovered, ok := recoverCodexStructuredOutput(stdout.Bytes()); ok {
+			return recovered, nil
+		}
 		return nil, classifyCLIError(call.Provider, err, stderr.String())
 	}
 	if raw, err := os.ReadFile(resultPath); err == nil {
@@ -207,16 +210,64 @@ func (CLIBroker) Run(ctx context.Context, call model.Call) (json.RawMessage, err
 	} else if !os.IsNotExist(err) {
 		return nil, &DiagnosticError{Provider: call.Provider, Kind: DiagnosticStructuredOutput, Summary: "provider result file could not be read", Detail: err.Error()}
 	} else {
+		if recovered, ok := recoverCodexStructuredOutput(stdout.Bytes()); ok {
+			return recovered, nil
+		}
 		return nil, &DiagnosticError{Provider: call.Provider, Kind: DiagnosticStructuredOutput, Summary: "provider did not write the expected result file", Detail: resultPath}
 	}
 	out := bytes.TrimSpace(stdout.Bytes())
 	if len(out) != 0 && json.Valid(out) {
 		return out, nil
 	}
+	if recovered, ok := recoverCodexStructuredOutput(stdout.Bytes()); ok {
+		return recovered, nil
+	}
 	if len(out) != 0 {
 		return nil, &DiagnosticError{Provider: call.Provider, Kind: DiagnosticStructuredOutput, Summary: "provider printed non-JSON output", Detail: strings.TrimSpace(string(out))}
 	}
 	return nil, &DiagnosticError{Provider: call.Provider, Kind: DiagnosticStructuredOutput, Summary: "provider returned empty structured output", Detail: strings.TrimSpace(stderr.String())}
+}
+
+func recoverCodexStructuredOutput(stdout []byte) (json.RawMessage, bool) {
+	scanner := bufio.NewScanner(bytes.NewReader(stdout))
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	var recovered json.RawMessage
+	sawTurnCompleted := false
+	sawTurnFailed := false
+	for scanner.Scan() {
+		var payload map[string]any
+		if err := json.Unmarshal(scanner.Bytes(), &payload); err != nil {
+			continue
+		}
+		switch providerString(payload, "type") {
+		case "turn.completed":
+			sawTurnCompleted = true
+		case "turn.failed":
+			sawTurnFailed = true
+		case "item.completed":
+			item, _ := payload["item"].(map[string]any)
+			if providerString(item, "type") != "agent_message" {
+				continue
+			}
+			text := strings.TrimSpace(providerString(item, "text"))
+			if text == "" || !json.Valid([]byte(text)) {
+				continue
+			}
+			recovered = json.RawMessage(text)
+		}
+	}
+	if scanner.Err() != nil || !sawTurnCompleted || sawTurnFailed || len(recovered) == 0 {
+		return nil, false
+	}
+	return recovered, true
+}
+
+func providerString(payload map[string]any, key string) string {
+	if payload == nil {
+		return ""
+	}
+	value, _ := payload[key].(string)
+	return value
 }
 
 func resolveCommand(provider string) (string, error) {

@@ -234,6 +234,79 @@ exit 1
 	}
 }
 
+func TestCLIBrokerRunRecoversCodexStructuredOutputFromJSONLOnExitError(t *testing.T) {
+	binDir := t.TempDir()
+	script := filepath.Join(binDir, "codex")
+	body := `#!/bin/sh
+cat >/dev/null
+printf '%s\n' '{"type":"thread.started","thread_id":"thread_123"}'
+printf '%s\n' '{"type":"turn.started"}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"{\"task_state\":\"done\",\"verdict\":\"\",\"summary_md\":\"recovered\",\"next_action\":\"none\",\"questions\":[],\"warnings\":[]}"}}'
+printf '%s\n' '{"type":"turn.completed"}'
+echo "warning on stderr" >&2
+exit 1
+`
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	raw, err := (CLIBroker{}).Run(context.Background(), model.Call{
+		Provider:      "codex",
+		Mode:          "mutate",
+		Prompt:        "ignored",
+		WorkspaceRoot: t.TempDir(),
+		OutputDir:     t.TempDir(),
+		SchemaJSON:    `{"type":"object","additionalProperties":false}`,
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := string(raw); !strings.Contains(got, `"summary_md":"recovered"`) {
+		t.Fatalf("raw = %s", got)
+	}
+}
+
+func TestCLIBrokerRunRecoversCodexStructuredOutputWhenResultFileIsMissing(t *testing.T) {
+	binDir := t.TempDir()
+	script := filepath.Join(binDir, "codex")
+	body := `#!/bin/sh
+cat >/dev/null
+printf '%s\n' '{"type":"thread.started","thread_id":"thread_123"}'
+printf '%s\n' '{"type":"turn.started"}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"{\"task_state\":\"done\",\"verdict\":\"\",\"summary_md\":\"recovered_missing_file\",\"next_action\":\"none\",\"questions\":[],\"warnings\":[]}"}}'
+printf '%s\n' '{"type":"turn.completed"}'
+exit 0
+`
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	raw, err := (CLIBroker{}).Run(context.Background(), model.Call{
+		Provider:      "codex",
+		Mode:          "mutate",
+		Prompt:        "ignored",
+		WorkspaceRoot: t.TempDir(),
+		OutputDir:     t.TempDir(),
+		SchemaJSON:    `{"type":"object","additionalProperties":false}`,
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := string(raw); !strings.Contains(got, `"summary_md":"recovered_missing_file"`) {
+		t.Fatalf("raw = %s", got)
+	}
+}
+
+func TestRecoverCodexStructuredOutputRejectsTurnFailed(t *testing.T) {
+	raw, ok := recoverCodexStructuredOutput([]byte(strings.Join([]string{
+		`{"type":"item.completed","item":{"type":"agent_message","text":"{\"task_state\":\"done\"}"}}`,
+		`{"type":"turn.failed"}`,
+	}, "\n")))
+	if ok || raw != nil {
+		t.Fatalf("recoverCodexStructuredOutput() = %q, %v; want nil, false", string(raw), ok)
+	}
+}
+
 func TestCLIBrokerRunClassifiesRepoCheckFailure(t *testing.T) {
 	binDir := t.TempDir()
 	script := filepath.Join(binDir, "codex")
