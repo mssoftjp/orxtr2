@@ -614,6 +614,17 @@ func TestBuildPhasePromptIncludesStructuredDetailAndDiff(t *testing.T) {
 	}
 }
 
+func TestFinalSchemaRequiresVerdictAndAllowsEmptyString(t *testing.T) {
+	for _, want := range []string{
+		`"required":["task_state","verdict","summary_md","next_action","questions","warnings"]`,
+		`"verdict":{"type":"string","enum":["","clean","issues_found","partial"]}`,
+	} {
+		if !strings.Contains(finalSchema, want) {
+			t.Fatalf("finalSchema missing %q", want)
+		}
+	}
+}
+
 func TestGitDiffStatReturnsWorkingTreeSummary(t *testing.T) {
 	root := initGitRepo(t)
 	writeFile(t, filepath.Join(root, "main.go"), "package main\nfunc main() { println(\"changed\") }\n")
