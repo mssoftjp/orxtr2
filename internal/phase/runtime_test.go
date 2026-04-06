@@ -1,0 +1,536 @@
+package phase
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/mssoftjp/orxtr2/internal/config"
+	"github.com/mssoftjp/orxtr2/internal/layout"
+	"github.com/mssoftjp/orxtr2/internal/model"
+	"github.com/mssoftjp/orxtr2/internal/request"
+	"github.com/mssoftjp/orxtr2/internal/workspace"
+)
+
+type fakeBroker struct {
+	phaseCalls    int
+	routerCalls   int
+	compilerCalls int
+	phaseRoots    []string
+	routerRoots   []string
+	compilerRoots []string
+}
+
+func (f *fakeBroker) Check(context.Context, string) error { return nil }
+
+func (f *fakeBroker) Run(_ context.Context, call model.Call) (json.RawMessage, error) {
+	if strings.Contains(call.SchemaJSON, `"done_when"`) {
+		f.compilerCalls++
+		f.compilerRoots = append(f.compilerRoots, call.WorkspaceRoot)
+		return json.RawMessage(`{"goal":"fallback goal","tasks":["task"],"done_when":["done"],"notes":[]}`), nil
+	}
+	if strings.Contains(call.SchemaJSON, `"decision"`) {
+		f.routerCalls++
+		f.routerRoots = append(f.routerRoots, call.WorkspaceRoot)
+		switch f.routerCalls {
+		case 1:
+			return json.RawMessage(`{"decision":"continue","next_phase":"implement","reason":"next","questions":[]}`), nil
+		case 2:
+			return json.RawMessage(`{"decision":"continue","next_phase":"review","reason":"next","questions":[]}`), nil
+		case 3:
+			return json.RawMessage(`{"decision":"continue","next_phase":"acceptance","reason":"next","questions":[]}`), nil
+		default:
+			return json.RawMessage(`{"decision":"done","next_phase":"","reason":"complete","questions":[]}`), nil
+		}
+	}
+	f.phaseCalls++
+	f.phaseRoots = append(f.phaseRoots, call.WorkspaceRoot)
+	switch f.phaseCalls {
+	case 1:
+		return json.RawMessage(`{"task_state":"done","summary_md":"plan done","next_action":"implement","questions":[],"warnings":[],"artifacts":{"plan.md":"# plan\n"}}`), nil
+	case 2:
+		return json.RawMessage(`{"task_state":"done","summary_md":"implement done","next_action":"review","questions":[],"warnings":[],"artifacts":{"implement.md":"# implement\n"}}`), nil
+	case 3:
+		return json.RawMessage(`{"task_state":"done","summary_md":"review done","next_action":"acceptance","questions":[],"warnings":[],"artifacts":{"review.md":"# review\n"}}`), nil
+	default:
+		return json.RawMessage(`{"goal":"goal","tasks":["t"],"done_when":["d"],"notes":[]}`), nil
+	}
+}
+
+func TestRuntimeRunWritesCurrentLayout(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte("module example.com/test\n\ngo 1.26.0\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "main_test.go"), []byte("package main\nimport \"testing\"\nfunc TestOK(t *testing.T){}\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	cfg := config.Default(root)
+	broker := &fakeBroker{}
+	rt := Runtime{Broker: broker}
+	result, err := rt.Run(context.Background(), RunOptions{
+		Request:       "## Goal\nImplement\n\n## Tasks\n- code\n\n## Done When\n- tests pass\n",
+		RequestSource: "inline",
+		Config:        cfg,
+		Workspace: workspace.Info{
+			Root:          root,
+			InvocationCWD: root,
+		},
+		Layout:       layout.New(root),
+		ProviderHint: "codex",
+		WorktreeMode: "off",
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if result.TaskState != "done" {
+		t.Fatalf("task state = %q", result.TaskState)
+	}
+	for _, path := range []string{
+		filepath.Join(root, ".orxtr2", "current", "detail.json"),
+		filepath.Join(root, ".orxtr2", "current", "phases", "01-plan", "plan.md"),
+		filepath.Join(root, ".orxtr2", "current", "phases", "02-implement", "implement.md"),
+		filepath.Join(root, ".orxtr2", "current", "phases", "03-review", "review.md"),
+		filepath.Join(root, ".orxtr2", "current", "router", "latest.json"),
+	} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("missing %s: %v", path, err)
+		}
+	}
+}
+
+func TestRuntimeRunWritesLivePhaseStatusBeforePhaseCompletes(t *testing.T) {
+	root := t.TempDir()
+	cfg := config.Default(root)
+	broker := &blockingPhaseBroker{phaseStarted: make(chan struct{}), releasePhase: make(chan struct{})}
+	rt := Runtime{Broker: broker}
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := rt.Run(context.Background(), RunOptions{
+			Request:       "## Goal\nImplement\n\n## Tasks\n- code\n\n## Done When\n- tests pass\n",
+			RequestSource: "inline",
+			Config:        cfg,
+			Workspace: workspace.Info{
+				Root:          root,
+				InvocationCWD: root,
+			},
+			Layout:       layout.New(root),
+			ProviderHint: "codex",
+			WorktreeMode: "off",
+		})
+		errCh <- err
+	}()
+	<-broker.phaseStarted
+	data, err := os.ReadFile(filepath.Join(root, ".orxtr2", "current", "status.json"))
+	if err != nil {
+		t.Fatalf("ReadFile(status): %v", err)
+	}
+	var status Status
+	if err := json.Unmarshal(data, &status); err != nil {
+		t.Fatalf("Unmarshal(status): %v", err)
+	}
+	if status.CurrentPhase != "plan" || status.PhaseIndex != 1 || status.TotalPhases == 0 {
+		t.Fatalf("live status = %+v", status)
+	}
+	close(broker.releasePhase)
+	if err := <-errCh; err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+}
+
+func TestRuntimeRunUsesInvocationSubdirForCompilerRouterAndPhase(t *testing.T) {
+	root := t.TempDir()
+	subdir := filepath.Join(root, "pkg", "feature")
+	if err := os.MkdirAll(subdir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	cfg := config.Default(root)
+	broker := &fakeBroker{}
+	rt := Runtime{Broker: broker}
+	_, err := rt.Run(context.Background(), RunOptions{
+		Request:       "Implement the requested change.",
+		RequestSource: "inline",
+		Config:        cfg,
+		Workspace: workspace.Info{
+			Root:          root,
+			InvocationCWD: subdir,
+			RelativeCWD:   "pkg/feature",
+		},
+		Layout:       layout.New(root),
+		ProviderHint: "codex",
+		WorktreeMode: "off",
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	want := subdir
+	for _, got := range append(append([]string{}, broker.compilerRoots...), append(broker.phaseRoots, broker.routerRoots...)...) {
+		if got != want {
+			t.Fatalf("workspace root = %q, want %q", got, want)
+		}
+	}
+	if broker.compilerCalls == 0 || broker.routerCalls == 0 || broker.phaseCalls == 0 {
+		t.Fatalf("expected compiler/router/phase calls, got compiler=%d router=%d phase=%d", broker.compilerCalls, broker.routerCalls, broker.phaseCalls)
+	}
+}
+
+func TestRuntimeRunReusesManagedWorktreePathAcrossRuns(t *testing.T) {
+	root := initGitRepo(t)
+	cfg := config.Default(root)
+	runCount := 0
+
+	run := func() InfoResult {
+		runCount++
+		runCfg := cfg
+		runCfg.Worktree.BranchPrefix = fmt.Sprintf("orxtr2-test-%d-", runCount)
+		rt := Runtime{Broker: &fakeBroker{}}
+		result, err := rt.Run(context.Background(), RunOptions{
+			Request:       "## Goal\nImplement\n\n## Tasks\n- code\n\n## Done When\n- tests pass\n",
+			RequestSource: "inline",
+			Config:        runCfg,
+			Workspace: workspace.Info{
+				Root:          root,
+				InvocationCWD: root,
+				IsGitRepo:     true,
+				RepoRoot:      root,
+				GitCommonDir:  filepath.Join(root, ".git"),
+				Head:          gitHead(t, root),
+			},
+			Layout:       layout.New(root),
+			ProviderHint: "codex",
+			WorktreeMode: "auto",
+		})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if result.TaskState != "done" {
+			t.Fatalf("task state = %q", result.TaskState)
+		}
+		var info struct {
+			Mode           string `json:"mode"`
+			ManagedRoot    string `json:"managed_root"`
+			FallbackReason string `json:"fallback_reason"`
+		}
+		data, err := os.ReadFile(filepath.Join(root, ".orxtr2", "current", "worktree.json"))
+		if err != nil {
+			t.Fatalf("ReadFile: %v", err)
+		}
+		if err := json.Unmarshal(data, &info); err != nil {
+			t.Fatalf("Unmarshal: %v", err)
+		}
+		return InfoResult{
+			Mode:           info.Mode,
+			ManagedRoot:    info.ManagedRoot,
+			FallbackReason: info.FallbackReason,
+		}
+	}
+
+	first := run()
+	if first.Mode != "worktree" {
+		t.Fatalf("first mode = %q, fallback=%q", first.Mode, first.FallbackReason)
+	}
+	second := run()
+	if second.Mode != "worktree" {
+		t.Fatalf("second mode = %q, fallback=%q", second.Mode, second.FallbackReason)
+	}
+	if first.ManagedRoot != second.ManagedRoot {
+		t.Fatalf("managed root changed: %q != %q", first.ManagedRoot, second.ManagedRoot)
+	}
+}
+
+func TestRuntimeRunPreservesPriorCurrentWhenInitFails(t *testing.T) {
+	root := t.TempDir()
+	l := layout.New(root)
+	if err := l.EnsureRunDirs(); err != nil {
+		t.Fatalf("EnsureRunDirs: %v", err)
+	}
+	if err := os.WriteFile(l.StatusPath, []byte(`{"summary":"prior"}`), 0o644); err != nil {
+		t.Fatalf("WriteFile(status): %v", err)
+	}
+	rt := Runtime{Broker: &compilerErrorBroker{}}
+	_, err := rt.Run(context.Background(), RunOptions{
+		Request:       "Please fix this repository.",
+		RequestSource: "inline",
+		Config:        config.Default(root),
+		Workspace: workspace.Info{
+			Root:          root,
+			InvocationCWD: root,
+		},
+		Layout:       l,
+		ProviderHint: "codex",
+		WorktreeMode: "off",
+	})
+	if err == nil {
+		t.Fatal("expected run error")
+	}
+	data, readErr := os.ReadFile(l.StatusPath)
+	if readErr != nil {
+		t.Fatalf("ReadFile(status): %v", readErr)
+	}
+	if !strings.Contains(string(data), "prior") {
+		t.Fatalf("prior current state was replaced:\n%s", string(data))
+	}
+}
+
+func TestRuntimeRunPersistsFailureStateAfterPromote(t *testing.T) {
+	root := t.TempDir()
+	rt := Runtime{Broker: &phaseErrorBroker{}}
+	_, err := rt.Run(context.Background(), RunOptions{
+		Request:       "## Goal\nImplement\n\n## Tasks\n- code\n\n## Done When\n- tests pass\n",
+		RequestSource: "inline",
+		Config:        config.Default(root),
+		Workspace: workspace.Info{
+			Root:          root,
+			InvocationCWD: root,
+		},
+		Layout:       layout.New(root),
+		ProviderHint: "codex",
+		WorktreeMode: "off",
+	})
+	if err == nil {
+		t.Fatal("expected run error")
+	}
+	data, readErr := os.ReadFile(filepath.Join(root, ".orxtr2", "current", "status.json"))
+	if readErr != nil {
+		t.Fatalf("ReadFile(status): %v", readErr)
+	}
+	var status Status
+	if err := json.Unmarshal(data, &status); err != nil {
+		t.Fatalf("Unmarshal(status): %v", err)
+	}
+	if status.RunState != "finished" || status.TaskState != "retryable_error" {
+		t.Fatalf("status = %+v", status)
+	}
+}
+
+func TestRuntimeRunFiltersInspectWarningsFromFinalOutput(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "go.mod"), "module example.com/test\n\ngo 1.26.0\n")
+	writeFile(t, filepath.Join(root, "main_test.go"), "package main\nimport \"testing\"\nfunc TestOK(t *testing.T){}\n")
+	rt := Runtime{Broker: &warningBroker{}}
+	result, err := rt.Run(context.Background(), RunOptions{
+		Request:       "## Goal\nImplement\n\n## Tasks\n- code\n\n## Done When\n- tests pass\n",
+		RequestSource: "inline",
+		Config:        config.Default(root),
+		Workspace: workspace.Info{
+			Root:          root,
+			InvocationCWD: root,
+		},
+		Layout:       layout.New(root),
+		ProviderHint: "codex",
+		WorktreeMode: "off",
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(result.Warnings) != 1 || result.Warnings[0] != "implement warning" {
+		t.Fatalf("warnings = %#v", result.Warnings)
+	}
+}
+
+func TestRunAcceptanceUsesExecutionRoot(t *testing.T) {
+	root := t.TempDir()
+	subdir := filepath.Join(root, "pkg", "feature")
+	if err := os.MkdirAll(subdir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	phaseDir := filepath.Join(root, "phase")
+	if err := os.MkdirAll(phaseDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	result, artifactPaths, err := runAcceptance(context.Background(), subdir, phaseDir, "acceptance.md", []string{"pwd"})
+	if err != nil {
+		t.Fatalf("runAcceptance: %v", err)
+	}
+	if !strings.Contains(result.SummaryMD, subdir) {
+		t.Fatalf("summary = %q, want to contain %q", result.SummaryMD, subdir)
+	}
+	if len(artifactPaths) != 1 || filepath.Base(artifactPaths[0]) != "acceptance.md" {
+		t.Fatalf("artifact paths = %#v", artifactPaths)
+	}
+}
+
+func TestRunPhaseMaterializesRequiredOutputFile(t *testing.T) {
+	root := t.TempDir()
+	phaseDir := filepath.Join(root, "phase")
+	if err := os.MkdirAll(phaseDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	rt := Runtime{Broker: &requiredArtifactBroker{}}
+	cfg := config.Default(root)
+	result, artifactPaths, err := rt.runPhase(context.Background(), config.PhaseConfig{
+		Name:       "review",
+		Kind:       "agent",
+		Mode:       "inspect",
+		Provider:   "codex",
+		Model:      "gpt-5.4",
+		Effort:     "medium",
+		OutputFile: "review.md",
+	}, root, phaseDir, "prompt", cfg)
+	if err != nil {
+		t.Fatalf("runPhase: %v", err)
+	}
+	if result.TaskState != "done" {
+		t.Fatalf("task state = %q", result.TaskState)
+	}
+	if len(artifactPaths) != 1 || filepath.Base(artifactPaths[0]) != "review.md" {
+		t.Fatalf("artifact paths = %#v", artifactPaths)
+	}
+	body, err := os.ReadFile(filepath.Join(phaseDir, "review.md"))
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	if string(body) != "review summary\n" {
+		t.Fatalf("artifact body = %q", string(body))
+	}
+}
+
+func TestBuildPhasePromptSkipsHandoffOnFirstPhase(t *testing.T) {
+	prompt := buildPhasePrompt(request.Detail{RawRequest: "ship it"}, config.PhaseConfig{
+		Name:         "plan",
+		Purpose:      "Shape the approach",
+		Instructions: "Plan the work",
+		OutputFile:   "plan.md",
+	}, Status{}, layout.New("/repo"))
+	if strings.Contains(prompt, "Handoff path:") {
+		t.Fatalf("prompt should not mention handoff on first phase:\n%s", prompt)
+	}
+}
+
+type requiredArtifactBroker struct{}
+
+func (r *requiredArtifactBroker) Check(context.Context, string) error { return nil }
+
+func (r *requiredArtifactBroker) Run(context.Context, model.Call) (json.RawMessage, error) {
+	return json.RawMessage(`{"task_state":"done","summary_md":"review summary","next_action":"none","questions":[],"warnings":[],"artifacts":{}}`), nil
+}
+
+type InfoResult struct {
+	Mode           string
+	ManagedRoot    string
+	FallbackReason string
+}
+
+func initGitRepo(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "go.mod"), "module example.com/test\n\ngo 1.26.0\n")
+	writeFile(t, filepath.Join(root, "main_test.go"), "package main\nimport \"testing\"\nfunc TestOK(t *testing.T){}\n")
+	runGit(t, root, "init")
+	runGit(t, root, "config", "user.email", "test@example.com")
+	runGit(t, root, "config", "user.name", "Test User")
+	runGit(t, root, "add", ".")
+	runGit(t, root, "commit", "-m", "init")
+	return root
+}
+
+func gitHead(t *testing.T, dir string) string {
+	t.Helper()
+	cmd := exec.Command("git", "rev-parse", "HEAD")
+	cmd.Dir = dir
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("git rev-parse HEAD: %v", err)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func runGit(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, strings.TrimSpace(string(out)))
+	}
+}
+
+func writeFile(t *testing.T, path, body string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatalf("WriteFile %s: %v", path, err)
+	}
+}
+
+type blockingPhaseBroker struct {
+	phaseStarted chan struct{}
+	releasePhase chan struct{}
+	routerCalls  int
+}
+
+func (b *blockingPhaseBroker) Check(context.Context, string) error { return nil }
+
+func (b *blockingPhaseBroker) Run(_ context.Context, call model.Call) (json.RawMessage, error) {
+	if strings.Contains(call.SchemaJSON, `"decision"`) {
+		b.routerCalls++
+		if b.routerCalls == 1 {
+			return json.RawMessage(`{"decision":"done","next_phase":"","reason":"complete","questions":[]}`), nil
+		}
+		return json.RawMessage(`{"decision":"done","next_phase":"","reason":"complete","questions":[]}`), nil
+	}
+	close(b.phaseStarted)
+	<-b.releasePhase
+	return json.RawMessage(`{"task_state":"done","summary_md":"plan done","next_action":"none","questions":[],"warnings":[],"artifacts":{"plan.md":"# plan\n"}}`), nil
+}
+
+type compilerErrorBroker struct{}
+
+func (c *compilerErrorBroker) Check(context.Context, string) error { return nil }
+
+func (c *compilerErrorBroker) Run(context.Context, model.Call) (json.RawMessage, error) {
+	return nil, errors.New("compiler failed")
+}
+
+type phaseErrorBroker struct{}
+
+func (p *phaseErrorBroker) Check(context.Context, string) error { return nil }
+
+func (p *phaseErrorBroker) Run(_ context.Context, call model.Call) (json.RawMessage, error) {
+	if strings.Contains(call.SchemaJSON, `"decision"`) {
+		return json.RawMessage(`{"decision":"done","next_phase":"","reason":"complete","questions":[]}`), nil
+	}
+	if strings.Contains(call.SchemaJSON, `"done_when"`) {
+		return json.RawMessage(`{"goal":"goal","tasks":["task"],"done_when":["done"],"notes":[]}`), nil
+	}
+	return nil, errors.New("phase failed")
+}
+
+type warningBroker struct {
+	phaseCalls  int
+	routerCalls int
+}
+
+func (w *warningBroker) Check(context.Context, string) error { return nil }
+
+func (w *warningBroker) Run(_ context.Context, call model.Call) (json.RawMessage, error) {
+	if strings.Contains(call.SchemaJSON, `"decision"`) {
+		w.routerCalls++
+		switch w.routerCalls {
+		case 1:
+			return json.RawMessage(`{"decision":"continue","next_phase":"implement","reason":"next","questions":[]}`), nil
+		case 2:
+			return json.RawMessage(`{"decision":"continue","next_phase":"review","reason":"next","questions":[]}`), nil
+		case 3:
+			return json.RawMessage(`{"decision":"continue","next_phase":"acceptance","reason":"next","questions":[]}`), nil
+		default:
+			return json.RawMessage(`{"decision":"done","next_phase":"","reason":"complete","questions":[]}`), nil
+		}
+	}
+	w.phaseCalls++
+	switch w.phaseCalls {
+	case 1:
+		return json.RawMessage(`{"task_state":"done","summary_md":"plan","next_action":"implement","questions":[],"warnings":["plan warning"],"artifacts":{"plan.md":"# plan\n"}}`), nil
+	case 2:
+		return json.RawMessage(`{"task_state":"done","summary_md":"implement","next_action":"review","questions":[],"warnings":["implement warning"],"artifacts":{"implement.md":"# implement\n"}}`), nil
+	case 3:
+		return json.RawMessage(`{"task_state":"done","summary_md":"review","next_action":"acceptance","questions":[],"warnings":["review warning"],"artifacts":{"review.md":"# review\n"}}`), nil
+	default:
+		return nil, errors.New("unexpected phase call")
+	}
+}

@@ -1,0 +1,263 @@
+package provider
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/mssoftjp/orxtr2/internal/model"
+)
+
+func TestCLIBrokerRunUsesWorkspaceRootAndCodexResultFile(t *testing.T) {
+	binDir := t.TempDir()
+	workspaceRoot := t.TempDir()
+	outputDir := t.TempDir()
+	argsLog := filepath.Join(t.TempDir(), "args.log")
+	promptLog := filepath.Join(t.TempDir(), "prompt.log")
+	script := filepath.Join(binDir, "codex")
+	body := `#!/bin/sh
+set -eu
+result_path=""
+schema_path=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --output-last-message)
+      result_path="$2"
+      shift 2
+      ;;
+    --output-schema)
+      schema_path="$2"
+      shift 2
+      ;;
+    *)
+      printf '%s\n' "$1" >>"` + argsLog + `"
+      shift
+      ;;
+  esac
+done
+cat >"` + promptLog + `"
+[ -n "$schema_path" ] && [ -f "$schema_path" ]
+printf '{"cwd":"%s"}\n' "$(pwd)" >"$result_path"
+`
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	oldPath := os.Getenv("PATH")
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+oldPath)
+
+	raw, err := (CLIBroker{}).Run(context.Background(), model.Call{
+		Provider:        "codex",
+		Model:           "gpt-5.4",
+		Effort:          "high",
+		Mode:            "inspect",
+		Prompt:          "ignored",
+		WorkspaceRoot:   workspaceRoot,
+		OutputDir:       outputDir,
+		SchemaJSON:      `{"type":"object"}`,
+		AllowOutsideGit: true,
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got, want := string(raw), "{\"cwd\":\""+workspaceRoot+"\"}"; got != want {
+		t.Fatalf("output = %s, want %s", got, want)
+	}
+	argsData, err := os.ReadFile(argsLog)
+	if err != nil {
+		t.Fatalf("ReadFile(args): %v", err)
+	}
+	for _, want := range []string{
+		"exec",
+		"--json",
+		"--add-dir",
+		"--sandbox",
+		"read-only",
+		"--cd",
+		workspaceRoot,
+		"--model",
+		"gpt-5.4",
+		"--config",
+		`model_reasoning_effort="high"`,
+		"--skip-git-repo-check",
+		"-",
+	} {
+		if !containsLine(string(argsData), want) {
+			t.Fatalf("args missing %q:\n%s", want, string(argsData))
+		}
+	}
+	promptData, err := os.ReadFile(promptLog)
+	if err != nil {
+		t.Fatalf("ReadFile(prompt): %v", err)
+	}
+	if string(promptData) != "ignored" {
+		t.Fatalf("prompt = %q, want %q", string(promptData), "ignored")
+	}
+}
+
+func TestCommandArgsUseFullAutoForMutate(t *testing.T) {
+	got := commandArgs(model.Call{
+		Provider:      "codex",
+		Model:         "gpt-5.4",
+		Effort:        "medium",
+		Mode:          "mutate",
+		WorkspaceRoot: "/tmp/work",
+	}, "/tmp/schema.json", "/tmp/result.json", "/tmp/io")
+	for _, want := range []string{
+		"exec",
+		"--json",
+		"--output-schema",
+		"/tmp/schema.json",
+		"--output-last-message",
+		"/tmp/result.json",
+		"--add-dir",
+		"/tmp/io",
+		"--full-auto",
+		"--cd",
+		"/tmp/work",
+		"--model",
+		"gpt-5.4",
+		"--config",
+		`model_reasoning_effort="medium"`,
+		"-",
+	} {
+		if !sliceContains(got, want) {
+			t.Fatalf("args missing %q: %#v", want, got)
+		}
+	}
+	if sliceContains(got, "--sandbox") {
+		t.Fatalf("mutate args should not include --sandbox when using --full-auto: %#v", got)
+	}
+}
+
+func TestResolveCommandRejectsUnknownProvider(t *testing.T) {
+	if _, err := resolveCommand("claude"); err == nil {
+		t.Fatal("expected unsupported provider error")
+	}
+	if _, err := resolveCommand("mystery"); err == nil {
+		t.Fatal("expected unsupported provider error")
+	}
+}
+
+func TestCLIBrokerRunClassifiesAuthFailure(t *testing.T) {
+	binDir := t.TempDir()
+	script := filepath.Join(binDir, "codex")
+	body := `#!/bin/sh
+echo "authentication required" >&2
+exit 1
+`
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	_, err := (CLIBroker{}).Run(context.Background(), model.Call{
+		Provider:      "codex",
+		Mode:          "inspect",
+		Prompt:        "ignored",
+		WorkspaceRoot: t.TempDir(),
+		OutputDir:     t.TempDir(),
+	})
+	var diag *DiagnosticError
+	if !errors.As(err, &diag) {
+		t.Fatalf("expected diagnostic error, got %v", err)
+	}
+	if diag.Kind != DiagnosticAuth {
+		t.Fatalf("kind = %q", diag.Kind)
+	}
+}
+
+func TestCLIBrokerRunClassifiesCapabilityFailure(t *testing.T) {
+	binDir := t.TempDir()
+	script := filepath.Join(binDir, "codex")
+	body := `#!/bin/sh
+echo "unknown flag: --output-last-message" >&2
+exit 1
+`
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	_, err := (CLIBroker{}).Run(context.Background(), model.Call{
+		Provider:      "codex",
+		Mode:          "inspect",
+		Prompt:        "ignored",
+		WorkspaceRoot: t.TempDir(),
+		OutputDir:     t.TempDir(),
+	})
+	var diag *DiagnosticError
+	if !errors.As(err, &diag) {
+		t.Fatalf("expected diagnostic error, got %v", err)
+	}
+	if diag.Kind != DiagnosticCapability {
+		t.Fatalf("kind = %q", diag.Kind)
+	}
+}
+
+func TestCLIBrokerRunClassifiesMissingStructuredOutput(t *testing.T) {
+	binDir := t.TempDir()
+	script := filepath.Join(binDir, "codex")
+	body := `#!/bin/sh
+exit 0
+`
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	_, err := (CLIBroker{}).Run(context.Background(), model.Call{
+		Provider:      "codex",
+		Mode:          "inspect",
+		Prompt:        "ignored",
+		WorkspaceRoot: t.TempDir(),
+		OutputDir:     t.TempDir(),
+	})
+	var diag *DiagnosticError
+	if !errors.As(err, &diag) {
+		t.Fatalf("expected diagnostic error, got %v", err)
+	}
+	if diag.Kind != DiagnosticStructuredOutput {
+		t.Fatalf("kind = %q", diag.Kind)
+	}
+}
+
+func TestDescribeIncludesKindAndDetail(t *testing.T) {
+	got := Describe(&DiagnosticError{Provider: "codex", Kind: DiagnosticAuth, Summary: "provider authentication failed", Detail: "login required"})
+	if !strings.Contains(got, "auth") || !strings.Contains(got, "login required") {
+		t.Fatalf("describe = %q", got)
+	}
+}
+
+func containsLine(text, want string) bool {
+	for _, line := range splitLines(text) {
+		if line == want {
+			return true
+		}
+	}
+	return false
+}
+
+func sliceContains(items []string, want string) bool {
+	for _, item := range items {
+		if item == want {
+			return true
+		}
+	}
+	return false
+}
+
+func splitLines(text string) []string {
+	var out []string
+	start := 0
+	for i := 0; i < len(text); i++ {
+		if text[i] != '\n' {
+			continue
+		}
+		out = append(out, text[start:i])
+		start = i + 1
+	}
+	if start <= len(text) {
+		out = append(out, text[start:])
+	}
+	return out
+}

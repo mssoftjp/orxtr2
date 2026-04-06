@@ -2,28 +2,52 @@ package layout
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
-	"time"
 )
 
 type Layout struct {
-	StoreRoot  string
-	CurrentRoot string
-	ContextDir string
-	PhasesDir  string
-	RouterDir  string
+	StoreRoot        string
+	CurrentRoot      string
+	CurrentName      string
+	ContextDir       string
+	PhasesDir        string
+	RouterDir        string
+	RequestPath      string
+	DetailPath       string
+	StatusPath       string
+	WorktreePath     string
+	PhaseCatalogPath string
+	HandoffPath      string
+	InputsPath       string
+	LatestRouterPath string
 }
 
 func New(workspaceRoot string) Layout {
 	storeRoot := filepath.Join(workspaceRoot, ".orxtr2")
-	currentRoot := filepath.Join(storeRoot, "current")
+	return newLayout(storeRoot, "current")
+}
+
+func newLayout(storeRoot, currentName string) Layout {
+	currentRoot := filepath.Join(storeRoot, currentName)
+	contextDir := filepath.Join(currentRoot, "context")
+	routerDir := filepath.Join(currentRoot, "router")
 	return Layout{
-		StoreRoot:   storeRoot,
-		CurrentRoot: currentRoot,
-		ContextDir:  filepath.Join(currentRoot, "context"),
-		PhasesDir:   filepath.Join(currentRoot, "phases"),
-		RouterDir:   filepath.Join(currentRoot, "router"),
+		StoreRoot:        storeRoot,
+		CurrentRoot:      currentRoot,
+		CurrentName:      currentName,
+		ContextDir:       contextDir,
+		PhasesDir:        filepath.Join(currentRoot, "phases"),
+		RouterDir:        routerDir,
+		RequestPath:      filepath.Join(currentRoot, "request.md"),
+		DetailPath:       filepath.Join(currentRoot, "detail.json"),
+		StatusPath:       filepath.Join(currentRoot, "status.json"),
+		WorktreePath:     filepath.Join(currentRoot, "worktree.json"),
+		PhaseCatalogPath: filepath.Join(currentRoot, "phase-catalog.json"),
+		HandoffPath:      filepath.Join(contextDir, "handoff.md"),
+		InputsPath:       filepath.Join(contextDir, "inputs.json"),
+		LatestRouterPath: filepath.Join(routerDir, "latest.json"),
 	}
 }
 
@@ -31,11 +55,26 @@ func (l Layout) EnsureStore() error {
 	return os.MkdirAll(l.StoreRoot, 0o755)
 }
 
+func (l Layout) Next() Layout {
+	return newLayout(l.StoreRoot, "current.next")
+}
+
+func (l Layout) Backup() Layout {
+	return newLayout(l.StoreRoot, "current.bak")
+}
+
 func (l Layout) ResetCurrent() error {
 	if err := os.RemoveAll(l.CurrentRoot); err != nil {
 		return err
 	}
-	return os.MkdirAll(l.ContextDir, 0o755)
+	return l.EnsureRunDirs()
+}
+
+func (l Layout) Reset() error {
+	if err := os.RemoveAll(l.CurrentRoot); err != nil {
+		return err
+	}
+	return nil
 }
 
 func (l Layout) EnsureRunDirs() error {
@@ -47,16 +86,48 @@ func (l Layout) EnsureRunDirs() error {
 	return nil
 }
 
+func (l Layout) PrepareNext() (Layout, error) {
+	next := l.Next()
+	if err := next.Reset(); err != nil {
+		return Layout{}, err
+	}
+	if err := next.EnsureRunDirs(); err != nil {
+		return Layout{}, err
+	}
+	return next, nil
+}
+
+func (l Layout) Promote(next Layout) error {
+	backup := l.Backup()
+	if err := backup.Reset(); err != nil {
+		return err
+	}
+	if _, err := os.Stat(l.CurrentRoot); err == nil {
+		if err := os.Rename(l.CurrentRoot, backup.CurrentRoot); err != nil {
+			return err
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	if err := os.Rename(next.CurrentRoot, l.CurrentRoot); err != nil {
+		if _, restoreErr := os.Stat(backup.CurrentRoot); restoreErr == nil {
+			_ = os.Rename(backup.CurrentRoot, l.CurrentRoot)
+		}
+		return err
+	}
+	return nil
+}
+
 func (l Layout) PhaseDir(step int, name string) string {
 	return filepath.Join(l.PhasesDir, phaseDirName(step, name))
 }
 
 func (l Layout) RouterDecisionPath(step int) string {
-	return filepath.Join(l.RouterDir, phaseDirName(step, "decision")+".json")
+	return filepath.Join(l.RouterDir, fmt.Sprintf("%02d.json", step))
 }
 
 func phaseDirName(step int, name string) string {
-	return time.Now().Format("20060102")
+	return fmt.Sprintf("%02d-%s", step, name)
 }
 
 func (l Layout) WriteJSON(path string, value any) error {

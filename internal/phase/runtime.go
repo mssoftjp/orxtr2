@@ -1,0 +1,488 @@
+package phase
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/mssoftjp/orxtr2/internal/config"
+	"github.com/mssoftjp/orxtr2/internal/layout"
+	"github.com/mssoftjp/orxtr2/internal/model"
+	"github.com/mssoftjp/orxtr2/internal/request"
+	"github.com/mssoftjp/orxtr2/internal/router"
+	"github.com/mssoftjp/orxtr2/internal/workspace"
+	"github.com/mssoftjp/orxtr2/internal/worktree"
+)
+
+type FinalResult struct {
+	TaskState  string            `json:"task_state"`
+	SummaryMD  string            `json:"summary_md"`
+	NextAction string            `json:"next_action"`
+	Questions  []string          `json:"questions"`
+	Warnings   []string          `json:"warnings"`
+	Artifacts  map[string]string `json:"artifacts,omitempty"`
+}
+
+type Status struct {
+	Version         int            `json:"version"`
+	RunState        string         `json:"run_state"`
+	TaskState       string         `json:"task_state"`
+	StartedAt       string         `json:"started_at"`
+	UpdatedAt       string         `json:"updated_at"`
+	FinishedAt      string         `json:"finished_at"`
+	CurrentPhase    string         `json:"current_phase"`
+	PhaseIndex      int            `json:"phase_index"`
+	TotalPhases     int            `json:"total_phases"`
+	ExecutionRoot   string         `json:"execution_root"`
+	WorktreeMode    string         `json:"worktree_mode"`
+	WorktreeRoot    string         `json:"worktree_root"`
+	PhaseRuns       map[string]int `json:"phase_runs"`
+	CompletedPhases []string       `json:"completed_phases"`
+	LastPhaseDir    string         `json:"last_phase_dir"`
+	LastResultPath  string         `json:"last_result_path"`
+	LastRouterPath  string         `json:"last_router_path"`
+	Summary         string         `json:"summary"`
+	Warnings        []string       `json:"warnings"`
+}
+
+type InputsRecord struct {
+	DetailJSON        string   `json:"detail_json"`
+	Handoff           string   `json:"handoff"`
+	LatestPhaseResult string   `json:"latest_phase_result"`
+	Artifacts         []string `json:"artifacts"`
+	RouterContext     string   `json:"router_context"`
+}
+
+type Runtime struct {
+	Broker model.Broker
+	Now    func() time.Time
+}
+
+type RunOptions struct {
+	Request       string
+	RequestSource string
+	Config        config.Config
+	Workspace     workspace.Info
+	Layout        layout.Layout
+	ProviderHint  string
+	WorktreeMode  string
+}
+
+func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) {
+	now := r.now()
+	if err := opts.Layout.EnsureStore(); err != nil {
+		return FinalResult{}, err
+	}
+	stagedLayout, err := opts.Layout.PrepareNext()
+	if err != nil {
+		return FinalResult{}, err
+	}
+	defer func() {
+		_ = stagedLayout.Reset()
+	}()
+	priorWorktree, err := worktree.Read(opts.Layout.WorktreePath)
+	if err != nil && !os.IsNotExist(err) {
+		return FinalResult{}, err
+	}
+	resolvedPhases := config.ResolvePhases(opts.Config)
+	sourceExecutionRoot := resolveExecutionDir(opts.Workspace.Root, opts.Workspace.RelativeCWD)
+	if err := os.WriteFile(stagedLayout.RequestPath, []byte(strings.TrimSpace(opts.Request)+"\n"), 0o644); err != nil {
+		return FinalResult{}, err
+	}
+	var compiler request.Compiler
+	if r.Broker != nil {
+		compiler = request.BrokerCompiler{
+			Broker:        r.Broker,
+			Model:         opts.Config.Compiler,
+			WorkspaceRoot: sourceExecutionRoot,
+		}
+	}
+	detail, _, err := request.Build(ctx, opts.Request, opts.RequestSource, opts.Workspace, resolvedPhases, nil, opts.ProviderHint, compiler)
+	if err != nil {
+		return FinalResult{}, err
+	}
+	if err := stagedLayout.WriteJSON(stagedLayout.DetailPath, detail); err != nil {
+		return FinalResult{}, err
+	}
+	if err := stagedLayout.WriteJSON(stagedLayout.PhaseCatalogPath, resolvedPhases); err != nil {
+		return FinalResult{}, err
+	}
+	wt, warnings, err := worktree.Prepare(ctx, opts.Workspace, opts.Config.Worktree, stagedLayout, opts.WorktreeMode, optionalWorktree(priorWorktree))
+	if err != nil {
+		return FinalResult{}, err
+	}
+	if err := stagedLayout.WriteJSON(stagedLayout.WorktreePath, wt); err != nil {
+		return FinalResult{}, err
+	}
+	executionRoot := resolveExecutionDir(wt.ExecutionRoot, opts.Workspace.RelativeCWD)
+	worktreeRoot := firstNonEmpty(wt.ManagedRoot, wt.ExecutionRoot)
+
+	totalCap := 0
+	for _, phaseCfg := range resolvedPhases {
+		totalCap += phaseCfg.MaxRuns
+	}
+	status := Status{
+		Version:       1,
+		RunState:      "running",
+		StartedAt:     now.Format(time.RFC3339),
+		UpdatedAt:     now.Format(time.RFC3339),
+		TotalPhases:   totalCap,
+		ExecutionRoot: executionRoot,
+		WorktreeMode:  wt.Mode,
+		WorktreeRoot:  worktreeRoot,
+		PhaseRuns:     map[string]int{},
+		Warnings:      warnings,
+	}
+	if err := stagedLayout.WriteJSON(stagedLayout.StatusPath, status); err != nil {
+		return FinalResult{}, err
+	}
+	if err := opts.Layout.Promote(stagedLayout); err != nil {
+		return FinalResult{}, err
+	}
+	activeLayout := opts.Layout
+
+	nextPhase := resolvedPhases[0].Name
+	var final FinalResult
+	for step := 1; step <= totalCap; step++ {
+		phaseCfg := mustPhase(resolvedPhases, nextPhase)
+		status.CurrentPhase = phaseCfg.Name
+		status.PhaseIndex = step
+		status.PhaseRuns[phaseCfg.Name]++
+		status.UpdatedAt = r.now().Format(time.RFC3339)
+		if err := activeLayout.WriteJSON(activeLayout.StatusPath, status); err != nil {
+			return FinalResult{}, err
+		}
+		phaseDir := activeLayout.PhaseDir(step, phaseCfg.Name)
+		if err := os.MkdirAll(phaseDir, 0o755); err != nil {
+			return FinalResult{}, r.failRun(activeLayout, &status, "retryable_error", err)
+		}
+		prompt := buildPhasePrompt(detail, phaseCfg, status, activeLayout)
+		if err := os.WriteFile(filepath.Join(phaseDir, "prompt.md"), []byte(prompt), 0o644); err != nil {
+			return FinalResult{}, r.failRun(activeLayout, &status, "retryable_error", err)
+		}
+		result, artifactPaths, err := r.runPhase(ctx, phaseCfg, executionRoot, phaseDir, prompt, opts.Config)
+		if err != nil {
+			return FinalResult{}, r.failRun(activeLayout, &status, "retryable_error", err)
+		}
+		resultPath := filepath.Join(phaseDir, "result.json")
+		if err := activeLayout.WriteJSON(resultPath, result); err != nil {
+			return FinalResult{}, r.failRun(activeLayout, &status, "retryable_error", err)
+		}
+		handoff := buildHandoff(detail, phaseCfg, result, artifactPaths)
+		if err := os.WriteFile(activeLayout.HandoffPath, []byte(handoff), 0o644); err != nil {
+			return FinalResult{}, r.failRun(activeLayout, &status, "retryable_error", err)
+		}
+		inputs := InputsRecord{
+			DetailJSON:        activeLayout.DetailPath,
+			Handoff:           activeLayout.HandoffPath,
+			LatestPhaseResult: resultPath,
+			Artifacts:         artifactPaths,
+			RouterContext:     activeLayout.LatestRouterPath,
+		}
+		if err := activeLayout.WriteJSON(activeLayout.InputsPath, inputs); err != nil {
+			return FinalResult{}, r.failRun(activeLayout, &status, "retryable_error", err)
+		}
+		status.CompletedPhases = append(status.CompletedPhases, phaseCfg.Name)
+		status.LastPhaseDir = phaseDir
+		status.LastResultPath = resultPath
+		status.Summary = result.SummaryMD
+		status.Warnings = append(status.Warnings, phaseWarnings(phaseCfg, result.Warnings)...)
+		status.UpdatedAt = r.now().Format(time.RFC3339)
+		if err := activeLayout.WriteJSON(activeLayout.StatusPath, status); err != nil {
+			return FinalResult{}, r.failRun(activeLayout, &status, "retryable_error", err)
+		}
+
+		acceptanceFailed := phaseCfg.Name == "acceptance" && result.TaskState != "done"
+		decision, routeErr := r.decideNext(ctx, opts.Config.Router, detail, status, resolvedPhases, handoff, resultPath, artifactPaths, phaseCfg.Name, result.TaskState, acceptanceFailed, executionRoot)
+		if routeErr != nil {
+			decision = router.Fallback(phaseCfg.Name, result.TaskState, resolvedPhases, status.PhaseRuns, acceptanceFailed)
+			status.Warnings = append(status.Warnings, fmt.Sprintf("router fallback after %s: %s", phaseCfg.Name, routeErr))
+		} else if err := router.Validate(decision, resolvedPhases, status.PhaseRuns); err != nil {
+			decision = router.Fallback(phaseCfg.Name, result.TaskState, resolvedPhases, status.PhaseRuns, acceptanceFailed)
+			status.Warnings = append(status.Warnings, fmt.Sprintf("router fallback after %s: %s", phaseCfg.Name, err))
+		}
+		routePath := activeLayout.RouterDecisionPath(step)
+		if err := activeLayout.WriteJSON(routePath, decision); err != nil {
+			return FinalResult{}, r.failRun(activeLayout, &status, "retryable_error", err)
+		}
+		if err := activeLayout.WriteJSON(activeLayout.LatestRouterPath, decision); err != nil {
+			return FinalResult{}, r.failRun(activeLayout, &status, "retryable_error", err)
+		}
+		status.LastRouterPath = routePath
+		status.UpdatedAt = r.now().Format(time.RFC3339)
+		if decision.Decision != "continue" {
+			status.RunState = "finished"
+			status.TaskState = decision.Decision
+			status.FinishedAt = r.now().Format(time.RFC3339)
+			status.Summary = firstNonEmpty(result.SummaryMD, decision.Reason)
+			status.Warnings = dedupe(status.Warnings)
+			if err := activeLayout.WriteJSON(activeLayout.StatusPath, status); err != nil {
+				return FinalResult{}, err
+			}
+			final = FinalResult{
+				TaskState:  decision.Decision,
+				SummaryMD:  firstNonEmpty(result.SummaryMD, decision.Reason),
+				NextAction: result.NextAction,
+				Questions:  append([]string{}, decision.Questions...),
+				Warnings:   status.Warnings,
+			}
+			if final.TaskState == "done" && phaseCfg.Name == "acceptance" && result.TaskState == "done" {
+				final.Questions = nil
+			}
+			return final, nil
+		}
+		nextPhase = decision.NextPhase
+		status.Warnings = dedupe(status.Warnings)
+		if err := activeLayout.WriteJSON(activeLayout.StatusPath, status); err != nil {
+			return FinalResult{}, r.failRun(activeLayout, &status, "retryable_error", err)
+		}
+	}
+
+	status.RunState = "finished"
+	status.TaskState = "blocked"
+	status.FinishedAt = r.now().Format(time.RFC3339)
+	status.Summary = "phase iteration limit reached"
+	status.Warnings = dedupe(status.Warnings)
+	if err := activeLayout.WriteJSON(activeLayout.StatusPath, status); err != nil {
+		return FinalResult{}, err
+	}
+	return FinalResult{TaskState: "blocked", SummaryMD: status.Summary, NextAction: "none", Warnings: status.Warnings}, nil
+}
+
+func (r Runtime) runPhase(ctx context.Context, phaseCfg config.PhaseConfig, executionRoot, phaseDir, prompt string, cfg config.Config) (FinalResult, []string, error) {
+	if phaseCfg.Kind == "command" {
+		return runAcceptance(ctx, executionRoot, phaseDir, phaseCfg.OutputFile, cfg.Acceptance.Commands)
+	}
+	raw, err := r.Broker.Run(ctx, model.Call{
+		Provider:        phaseCfg.Provider,
+		Model:           phaseCfg.Model,
+		Effort:          phaseCfg.Effort,
+		Mode:            phaseCfg.Mode,
+		Prompt:          prompt,
+		WorkspaceRoot:   executionRoot,
+		OutputDir:       phaseDir,
+		SchemaJSON:      finalSchema,
+		AllowOutsideGit: true,
+	})
+	if err != nil {
+		return FinalResult{}, nil, err
+	}
+	var result FinalResult
+	if err := json.Unmarshal(raw, &result); err != nil {
+		return FinalResult{}, nil, err
+	}
+	artifactPaths, err := materializeArtifacts(phaseDir, phaseCfg.OutputFile, result.SummaryMD, result.Artifacts)
+	if err != nil {
+		return FinalResult{}, nil, err
+	}
+	return result, artifactPaths, nil
+}
+
+func (r Runtime) decideNext(ctx context.Context, routerModel config.ModelConfig, detail request.Detail, status Status, phases []config.PhaseConfig, handoff, latestResult string, artifacts []string, lastPhase, lastTaskState string, acceptanceFailed bool, executionRoot string) (router.Decision, error) {
+	if r.Broker == nil {
+		return router.Decision{}, fmt.Errorf("no broker configured")
+	}
+	detailJSON, _ := json.Marshal(detail)
+	statusJSON, _ := json.Marshal(status)
+	resultBytes, _ := os.ReadFile(latestResult)
+	engine := router.Engine{Broker: r.Broker, Model: routerModel, WorkspaceRoot: executionRoot}
+	return engine.Decide(ctx, router.Input{
+		DetailJSON:       string(detailJSON),
+		StatusJSON:       string(statusJSON),
+		PhaseCatalog:     phases,
+		Handoff:          handoff,
+		LatestResult:     string(resultBytes),
+		ArtifactPaths:    artifacts,
+		LastPhase:        lastPhase,
+		LastTaskState:    lastTaskState,
+		AcceptanceFailed: acceptanceFailed,
+	})
+}
+
+func runAcceptance(ctx context.Context, executionRoot, phaseDir, outputFile string, commands []string) (FinalResult, []string, error) {
+	var report []string
+	taskState := "done"
+	for _, command := range commands {
+		cmd := exec.CommandContext(ctx, "sh", "-lc", command)
+		cmd.Dir = executionRoot
+		out, err := cmd.CombinedOutput()
+		report = append(report, "$ "+command, strings.TrimSpace(string(out)))
+		if err != nil {
+			taskState = "retryable_error"
+		}
+	}
+	body := strings.TrimSpace(strings.Join(report, "\n\n"))
+	if body == "" {
+		body = "No acceptance commands configured."
+	}
+	artifactPath := filepath.Join(phaseDir, filepath.Base(outputFile))
+	if err := os.WriteFile(artifactPath, []byte(body+"\n"), 0o644); err != nil {
+		return FinalResult{}, nil, err
+	}
+	return FinalResult{
+		TaskState:  taskState,
+		SummaryMD:  body,
+		NextAction: "none",
+		Warnings:   nil,
+	}, []string{artifactPath}, nil
+}
+
+func buildPhasePrompt(detail request.Detail, phaseCfg config.PhaseConfig, status Status, paths layout.Layout) string {
+	var sections []string
+	sections = append(sections, "# orxtr2 phase")
+	sections = append(sections, fmt.Sprintf("Current phase: %s", phaseCfg.Name))
+	sections = append(sections, fmt.Sprintf("Purpose: %s", phaseCfg.Purpose))
+	sections = append(sections, fmt.Sprintf("Instructions: %s", phaseCfg.Instructions))
+	sections = append(sections, fmt.Sprintf("Required artifact: %s (return it in artifacts with this exact filename)", phaseCfg.OutputFile))
+	sections = append(sections, "", "Detail:", detail.RawRequest, "")
+	sections = append(sections, fmt.Sprintf("Status path: %s", paths.StatusPath))
+	if len(status.CompletedPhases) > 0 {
+		sections = append(sections, fmt.Sprintf("Handoff path: %s", paths.HandoffPath))
+	}
+	return strings.TrimSpace(strings.Join(sections, "\n")) + "\n"
+}
+
+func buildHandoff(detail request.Detail, phaseCfg config.PhaseConfig, result FinalResult, artifacts []string) string {
+	lines := []string{
+		"# handoff",
+		"",
+		"## Goal",
+		detail.Goal,
+		"",
+		"## Latest Phase",
+		fmt.Sprintf("%s: %s", phaseCfg.Name, result.SummaryMD),
+		"",
+		"## Generated Artifacts",
+	}
+	if len(artifacts) == 0 {
+		lines = append(lines, "- none")
+	} else {
+		for _, artifact := range artifacts {
+			lines = append(lines, "- "+artifact)
+		}
+	}
+	lines = append(lines, "", "## Next expectation", result.NextAction)
+	return strings.Join(lines, "\n") + "\n"
+}
+
+func materializeArtifacts(phaseDir, outputFile, fallbackBody string, artifacts map[string]string) ([]string, error) {
+	keys := make([]string, 0, len(artifacts))
+	for name := range artifacts {
+		keys = append(keys, name)
+	}
+	if strings.TrimSpace(outputFile) != "" {
+		required := filepath.Base(outputFile)
+		found := false
+		for _, name := range keys {
+			if filepath.Base(name) == required {
+				found = true
+				break
+			}
+		}
+		if !found {
+			if artifacts == nil {
+				artifacts = map[string]string{}
+			}
+			artifacts[required] = strings.TrimSpace(fallbackBody) + "\n"
+			keys = append(keys, required)
+		}
+	}
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	sort.Strings(keys)
+	paths := make([]string, 0, len(keys))
+	for _, name := range keys {
+		path := filepath.Join(phaseDir, filepath.Base(name))
+		if err := os.WriteFile(path, []byte(artifacts[name]), 0o644); err != nil {
+			return nil, err
+		}
+		paths = append(paths, path)
+	}
+	return paths, nil
+}
+
+func mustPhase(phases []config.PhaseConfig, name string) config.PhaseConfig {
+	for _, phase := range phases {
+		if phase.Name == name {
+			return phase
+		}
+	}
+	panic("unknown phase: " + name)
+}
+
+func (r Runtime) now() time.Time {
+	if r.Now != nil {
+		return r.Now()
+	}
+	return time.Now().UTC()
+}
+
+func (r Runtime) failRun(paths layout.Layout, status *Status, taskState string, runErr error) error {
+	if status != nil {
+		now := r.now().Format(time.RFC3339)
+		status.RunState = "finished"
+		status.TaskState = taskState
+		status.Summary = runErr.Error()
+		status.FinishedAt = now
+		status.UpdatedAt = now
+		status.Warnings = dedupe(status.Warnings)
+		_ = paths.WriteJSON(paths.StatusPath, status)
+	}
+	return runErr
+}
+
+func phaseWarnings(phaseCfg config.PhaseConfig, warnings []string) []string {
+	if phaseCfg.Mode == "inspect" {
+		return nil
+	}
+	return warnings
+}
+
+func dedupe(items []string) []string {
+	seen := map[string]struct{}{}
+	var out []string
+	for _, item := range items {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		if _, ok := seen[item]; ok {
+			continue
+		}
+		seen[item] = struct{}{}
+		out = append(out, item)
+	}
+	return out
+}
+
+func resolveExecutionDir(root, relative string) string {
+	if strings.TrimSpace(relative) == "" {
+		return root
+	}
+	return filepath.Join(root, filepath.FromSlash(relative))
+}
+
+func optionalWorktree(info worktree.Info) *worktree.Info {
+	if info == (worktree.Info{}) {
+		return nil
+	}
+	return &info
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, value := range values {
+		if strings.TrimSpace(value) != "" {
+			return value
+		}
+	}
+	return ""
+}
+
+const finalSchema = `{"type":"object","additionalProperties":false,"properties":{"task_state":{"type":"string","enum":["done","needs_input","blocked","retryable_error"]},"summary_md":{"type":"string"},"next_action":{"type":"string"},"questions":{"type":"array","items":{"type":"string"}},"warnings":{"type":"array","items":{"type":"string"}},"artifacts":{"type":"object","additionalProperties":{"type":"string"}}},"required":["task_state","summary_md","next_action","questions","warnings"]}`

@@ -3,13 +3,17 @@ package config
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 )
 
-const DirName = ".orxtr2"
-const FileName = "config.json"
+const (
+	DirName  = ".orxtr2"
+	FileName = "config.json"
+	Version  = 1
+)
 
 type ModelConfig struct {
 	Provider string `json:"provider"`
@@ -21,9 +25,9 @@ type PhaseConfig struct {
 	Name         string `json:"name"`
 	Kind         string `json:"kind"`
 	Mode         string `json:"mode"`
-	Provider     string `json:"provider"`
-	Model        string `json:"model"`
-	Effort       string `json:"effort"`
+	Provider     string `json:"provider,omitempty"`
+	Model        string `json:"model,omitempty"`
+	Effort       string `json:"effort,omitempty"`
 	Purpose      string `json:"purpose"`
 	Instructions string `json:"instructions"`
 	OutputFile   string `json:"output_file"`
@@ -32,7 +36,7 @@ type PhaseConfig struct {
 
 type WorktreeConfig struct {
 	Enabled      bool   `json:"enabled"`
-	Path         string `json:"path"`
+	Root         string `json:"root,omitempty"`
 	BranchPrefix string `json:"branch_prefix"`
 }
 
@@ -41,23 +45,27 @@ type AcceptanceConfig struct {
 }
 
 type Config struct {
-	Compiler   ModelConfig      `json:"compiler"`
-	Router     ModelConfig      `json:"router"`
-	Worktree   WorktreeConfig   `json:"worktree"`
-	Acceptance AcceptanceConfig `json:"acceptance"`
-	Phases     []PhaseConfig    `json:"phases"`
+	Version         int              `json:"version"`
+	DefaultProvider string           `json:"default_provider"`
+	Compiler        ModelConfig      `json:"compiler"`
+	Router          ModelConfig      `json:"router"`
+	Worktree        WorktreeConfig   `json:"worktree"`
+	Acceptance      AcceptanceConfig `json:"acceptance"`
+	Phases          []PhaseConfig    `json:"phases"`
 }
 
 func Default(workspaceRoot string) Config {
 	return Config{
+		Version:         Version,
+		DefaultProvider: "codex",
 		Compiler: ModelConfig{
 			Provider: "codex",
-			Model:    "gpt5.4",
+			Model:    "gpt-5.4",
 			Effort:   "high",
 		},
 		Router: ModelConfig{
 			Provider: "codex",
-			Model:    "gpt5.4",
+			Model:    "gpt-5.4",
 			Effort:   "high",
 		},
 		Worktree: WorktreeConfig{
@@ -73,117 +81,22 @@ func Default(workspaceRoot string) Config {
 
 func defaultPhases() []PhaseConfig {
 	return []PhaseConfig{
-		{
-			Name:         "plan1",
-			Kind:         "agent",
-			Mode:         "inspect",
-			Provider:     "claude",
-			Model:        "opus4.6",
-			Effort:       "high",
-			Purpose:      "全体感を整える",
-			Instructions: "依頼の全体像、制約、実装方針、フェーズの狙いを整理する。",
-			OutputFile:   "plan1.md",
-			MaxRuns:      1,
-		},
-		{
-			Name:         "plan2",
-			Kind:         "agent",
-			Mode:         "inspect",
-			Provider:     "codex",
-			Model:        "gpt5.4",
-			Effort:       "high",
-			Purpose:      "詳細を詰める",
-			Instructions: "plan1 を前提に、実装対象、手順、検証方法、未解決事項を具体化する。",
-			OutputFile:   "plan2.md",
-			MaxRuns:      1,
-		},
-		{
-			Name:         "implement",
-			Kind:         "agent",
-			Mode:         "mutate",
-			Provider:     "codex",
-			Model:        "gpt5.4",
-			Effort:       "medium",
-			Purpose:      "実装",
-			Instructions: "plan1 と plan2 を踏まえて実装し、必要なコード変更を進める。",
-			OutputFile:   "implement.md",
-			MaxRuns:      3,
-		},
-		{
-			Name:         "check",
-			Kind:         "agent",
-			Mode:         "inspect",
-			Provider:     "codex",
-			Model:        "gpt5.4",
-			Effort:       "medium",
-			Purpose:      "不足や進捗不足の確認",
-			Instructions: "実装の不足、見落とし、進捗不足を確認し、やり直しが必要か判断する。",
-			OutputFile:   "check.md",
-			MaxRuns:      3,
-		},
-		{
-			Name:         "review",
-			Kind:         "agent",
-			Mode:         "inspect",
-			Provider:     "codex",
-			Model:        "gpt5.4",
-			Effort:       "medium",
-			Purpose:      "レビュー",
-			Instructions: "コードレビューを行い、回帰、欠落、設計上の問題を洗い出す。",
-			OutputFile:   "review.md",
-			MaxRuns:      2,
-		},
-		{
-			Name:         "fix",
-			Kind:         "agent",
-			Mode:         "mutate",
-			Provider:     "codex",
-			Model:        "gpt5.4",
-			Effort:       "medium",
-			Purpose:      "修正",
-			Instructions: "review の指摘に対応し、必要な修正を行う。",
-			OutputFile:   "fix.md",
-			MaxRuns:      2,
-		},
-		{
-			Name:         "review2",
-			Kind:         "agent",
-			Mode:         "inspect",
-			Provider:     "codex",
-			Model:        "gpt5.4",
-			Effort:       "medium",
-			Purpose:      "再レビュー",
-			Instructions: "fix 後の状態を再確認し、残件があるかをレビューする。",
-			OutputFile:   "review2.md",
-			MaxRuns:      2,
-		},
-		{
-			Name:         "fix2",
-			Kind:         "agent",
-			Mode:         "mutate",
-			Provider:     "codex",
-			Model:        "gpt5.4",
-			Effort:       "medium",
-			Purpose:      "再修正",
-			Instructions: "review2 の指摘が妥当であれば修正する。",
-			OutputFile:   "fix2.md",
-			MaxRuns:      2,
-		},
-		{
-			Name:         "acceptance",
-			Kind:         "command",
-			Mode:         "command",
-			Purpose:      "受け入れテスト",
-			Instructions: "workspace 設定の acceptance.commands を順に実行する。",
-			OutputFile:   "acceptance.md",
-			MaxRuns:      2,
-		},
+		{Name: "plan", Kind: "agent", Mode: "inspect", Provider: "codex", Model: "gpt-5.4", Effort: "high", Purpose: "Shape the approach", Instructions: "Review the request, constraints, target files, and verification needs. Produce a concise execution plan.", OutputFile: "plan.md", MaxRuns: 1},
+		{Name: "implement", Kind: "agent", Mode: "mutate", Provider: "codex", Model: "gpt-5.4", Effort: "medium", Purpose: "Implement the change", Instructions: "Implement the requested behavior, update docs and tests as needed, and summarize the concrete changes.", OutputFile: "implement.md", MaxRuns: 3},
+		{Name: "review", Kind: "agent", Mode: "inspect", Provider: "codex", Model: "gpt-5.4-mini", Effort: "medium", Purpose: "Review the result", Instructions: "Review the current changes with a bug, regression, and missing-test focus. Keep it concise and actionable.", OutputFile: "review.md", MaxRuns: 2},
+		{Name: "acceptance", Kind: "command", Mode: "command", Purpose: "Run acceptance commands", Instructions: "Run the configured acceptance commands in the execution root.", OutputFile: "acceptance.md", MaxRuns: 2},
 	}
 }
 
 func detectAcceptanceCommands(workspaceRoot string) []string {
 	if _, err := os.Stat(filepath.Join(workspaceRoot, "go.mod")); err == nil {
-		return []string{"go test ./..."}
+		commands := []string{"go test ./..."}
+		buildTarget := "./..."
+		if info, err := os.Stat(filepath.Join(workspaceRoot, "cmd", "orxtr2")); err == nil && info.IsDir() {
+			buildTarget = "./cmd/orxtr2"
+		}
+		commands = append(commands, "go build "+buildTarget)
+		return commands
 	}
 	return nil
 }
@@ -203,20 +116,14 @@ func Init(workspaceRoot string, force bool) (Config, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return Config{}, err
 	}
-	data, err := json.MarshalIndent(cfg, "", "  ")
-	if err != nil {
-		return Config{}, err
-	}
-	data = append(data, '\n')
-	if err := os.WriteFile(path, data, 0o644); err != nil {
+	if err := write(path, cfg); err != nil {
 		return Config{}, err
 	}
 	return cfg, nil
 }
 
 func Load(workspaceRoot string) (Config, error) {
-	path := Path(workspaceRoot)
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(Path(workspaceRoot))
 	if err != nil {
 		return Config{}, err
 	}
@@ -225,11 +132,84 @@ func Load(workspaceRoot string) (Config, error) {
 		return Config{}, err
 	}
 	applyDefaults(&cfg, workspaceRoot)
+	if err := Validate(cfg); err != nil {
+		return Config{}, err
+	}
 	return cfg, nil
+}
+
+func Validate(cfg Config) error {
+	if cfg.Version <= 0 {
+		return errors.New("version must be positive")
+	}
+	if strings.TrimSpace(cfg.DefaultProvider) == "" {
+		return errors.New("default_provider is required")
+	}
+	if err := validateModel("compiler", cfg.Compiler); err != nil {
+		return err
+	}
+	if err := validateModel("router", cfg.Router); err != nil {
+		return err
+	}
+	if strings.TrimSpace(cfg.Worktree.BranchPrefix) == "" {
+		return errors.New("worktree.branch_prefix is required")
+	}
+	if len(cfg.Phases) == 0 {
+		return errors.New("phases must not be empty")
+	}
+	seen := map[string]struct{}{}
+	for _, phase := range cfg.Phases {
+		if _, ok := seen[phase.Name]; ok {
+			return fmt.Errorf("duplicate phase %q", phase.Name)
+		}
+		seen[phase.Name] = struct{}{}
+		if strings.TrimSpace(phase.Name) == "" {
+			return errors.New("phase name is required")
+		}
+		switch phase.Kind {
+		case "agent", "command":
+		default:
+			return fmt.Errorf("phase %q has invalid kind %q", phase.Name, phase.Kind)
+		}
+		switch phase.Mode {
+		case "inspect", "mutate", "command":
+		default:
+			return fmt.Errorf("phase %q has invalid mode %q", phase.Name, phase.Mode)
+		}
+		if phase.Kind == "agent" {
+			if strings.TrimSpace(phase.Provider) == "" && strings.TrimSpace(cfg.DefaultProvider) == "" {
+				return fmt.Errorf("phase %q requires a provider", phase.Name)
+			}
+		}
+		if strings.TrimSpace(phase.OutputFile) == "" {
+			return fmt.Errorf("phase %q output_file is required", phase.Name)
+		}
+		if phase.MaxRuns <= 0 {
+			return fmt.Errorf("phase %q max_runs must be positive", phase.Name)
+		}
+	}
+	return nil
+}
+
+func ResolvePhases(cfg Config) []PhaseConfig {
+	phases := make([]PhaseConfig, len(cfg.Phases))
+	copy(phases, cfg.Phases)
+	for i := range phases {
+		if strings.TrimSpace(phases[i].Provider) == "" {
+			phases[i].Provider = cfg.DefaultProvider
+		}
+	}
+	return phases
 }
 
 func applyDefaults(cfg *Config, workspaceRoot string) {
 	def := Default(workspaceRoot)
+	if cfg.Version == 0 {
+		cfg.Version = def.Version
+	}
+	if strings.TrimSpace(cfg.DefaultProvider) == "" {
+		cfg.DefaultProvider = def.DefaultProvider
+	}
 	if strings.TrimSpace(cfg.Compiler.Provider) == "" {
 		cfg.Compiler = def.Compiler
 	}
@@ -245,4 +225,23 @@ func applyDefaults(cfg *Config, workspaceRoot string) {
 	if len(cfg.Phases) == 0 {
 		cfg.Phases = def.Phases
 	}
+}
+
+func validateModel(name string, cfg ModelConfig) error {
+	if strings.TrimSpace(cfg.Provider) == "" {
+		return fmt.Errorf("%s.provider is required", name)
+	}
+	if strings.TrimSpace(cfg.Model) == "" {
+		return fmt.Errorf("%s.model is required", name)
+	}
+	return nil
+}
+
+func write(path string, value any) error {
+	data, err := json.MarshalIndent(value, "", "  ")
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	return os.WriteFile(path, data, 0o644)
 }

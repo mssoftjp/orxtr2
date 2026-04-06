@@ -1,0 +1,247 @@
+package provider
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/mssoftjp/orxtr2/internal/model"
+)
+
+type CLIBroker struct{}
+
+type DiagnosticKind string
+
+const (
+	DiagnosticMissingBinary    DiagnosticKind = "missing_binary"
+	DiagnosticAuth             DiagnosticKind = "auth"
+	DiagnosticCapability       DiagnosticKind = "capability"
+	DiagnosticInvocation       DiagnosticKind = "cli_invocation"
+	DiagnosticStructuredOutput DiagnosticKind = "structured_output"
+)
+
+type DiagnosticError struct {
+	Provider string
+	Kind     DiagnosticKind
+	Summary  string
+	Detail   string
+}
+
+func (e *DiagnosticError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if strings.TrimSpace(e.Detail) == "" {
+		return fmt.Sprintf("%s: %s", e.Provider, e.Summary)
+	}
+	return fmt.Sprintf("%s: %s (%s)", e.Provider, e.Summary, e.Detail)
+}
+
+func Describe(err error) string {
+	var diag *DiagnosticError
+	if errors.As(err, &diag) {
+		if strings.TrimSpace(diag.Detail) == "" {
+			return fmt.Sprintf("%s", diag.Kind)
+		}
+		return fmt.Sprintf("%s: %s", diag.Kind, diag.Detail)
+	}
+	return err.Error()
+}
+
+func (CLIBroker) Check(ctx context.Context, provider string) error {
+	command, err := resolveCommand(provider)
+	if err != nil {
+		return err
+	}
+	path, err := exec.LookPath(command)
+	if err != nil {
+		return &DiagnosticError{Provider: provider, Kind: DiagnosticMissingBinary, Summary: "provider binary not found", Detail: command}
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	tempRoot, err := os.MkdirTemp("", "orxtr2-preflight-")
+	if err != nil {
+		return &DiagnosticError{Provider: provider, Kind: DiagnosticInvocation, Summary: "provider preflight setup failed", Detail: err.Error()}
+	}
+	defer os.RemoveAll(tempRoot)
+	raw, err := (CLIBroker{}).Run(checkCtx, model.Call{
+		Provider:      provider,
+		Mode:          "inspect",
+		Prompt:        `Return {"ok":true}.`,
+		WorkspaceRoot: tempRoot,
+		OutputDir:     tempRoot,
+		SchemaJSON:    `{"type":"object","additionalProperties":false,"properties":{"ok":{"type":"boolean"}},"required":["ok"]}`,
+	})
+	if err != nil {
+		return err
+	}
+	var result struct {
+		OK bool `json:"ok"`
+	}
+	if json.Unmarshal(raw, &result) != nil || !result.OK {
+		return &DiagnosticError{Provider: provider, Kind: DiagnosticStructuredOutput, Summary: "provider preflight returned unexpected output", Detail: path}
+	}
+	return nil
+}
+
+func (CLIBroker) Run(ctx context.Context, call model.Call) (json.RawMessage, error) {
+	command, err := resolveCommand(call.Provider)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := exec.LookPath(command); err != nil {
+		return nil, &DiagnosticError{Provider: call.Provider, Kind: DiagnosticMissingBinary, Summary: "provider binary not found", Detail: command}
+	}
+	schemaPath, resultPath, ioDir, cleanup, err := prepareCodexFiles(call)
+	if err != nil {
+		return nil, &DiagnosticError{Provider: call.Provider, Kind: DiagnosticInvocation, Summary: "provider I/O setup failed", Detail: err.Error()}
+	}
+	defer cleanup()
+	args := commandArgs(call, schemaPath, resultPath, ioDir)
+	cmd := exec.CommandContext(ctx, command, args...)
+	cmd.Dir = call.WorkspaceRoot
+	cmd.Stdin = strings.NewReader(call.Prompt)
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, classifyCLIError(call.Provider, err, stderr.String())
+	}
+	if raw, err := os.ReadFile(resultPath); err == nil {
+		out := bytes.TrimSpace(raw)
+		if len(out) != 0 {
+			if !json.Valid(out) {
+				return nil, &DiagnosticError{Provider: call.Provider, Kind: DiagnosticStructuredOutput, Summary: "provider wrote invalid JSON to result file", Detail: resultPath}
+			}
+			return out, nil
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, &DiagnosticError{Provider: call.Provider, Kind: DiagnosticStructuredOutput, Summary: "provider result file could not be read", Detail: err.Error()}
+	} else {
+		return nil, &DiagnosticError{Provider: call.Provider, Kind: DiagnosticStructuredOutput, Summary: "provider did not write the expected result file", Detail: resultPath}
+	}
+	out := bytes.TrimSpace(stdout.Bytes())
+	if len(out) != 0 && json.Valid(out) {
+		return out, nil
+	}
+	if len(out) != 0 {
+		return nil, &DiagnosticError{Provider: call.Provider, Kind: DiagnosticStructuredOutput, Summary: "provider printed non-JSON output", Detail: strings.TrimSpace(string(out))}
+	}
+	return nil, &DiagnosticError{Provider: call.Provider, Kind: DiagnosticStructuredOutput, Summary: "provider returned empty structured output", Detail: strings.TrimSpace(stderr.String())}
+}
+
+func resolveCommand(provider string) (string, error) {
+	switch strings.TrimSpace(provider) {
+	case "codex":
+		return "codex", nil
+	default:
+		return "", fmt.Errorf("provider %q is not supported by this build", strings.TrimSpace(provider))
+	}
+}
+
+func commandArgs(call model.Call, schemaPath, resultPath, ioDir string) []string {
+	args := []string{"exec", "--json"}
+	if strings.TrimSpace(schemaPath) != "" {
+		args = append(args, "--output-schema", schemaPath)
+	}
+	if strings.TrimSpace(resultPath) != "" {
+		args = append(args, "--output-last-message", resultPath)
+	}
+	if strings.TrimSpace(ioDir) != "" {
+		args = append(args, "--add-dir", ioDir)
+	}
+	switch strings.TrimSpace(call.Mode) {
+	case "mutate":
+		args = append(args, "--full-auto")
+	default:
+		args = append(args, "--sandbox", "read-only")
+	}
+	if strings.TrimSpace(call.WorkspaceRoot) != "" {
+		args = append(args, "--cd", call.WorkspaceRoot)
+	}
+	if strings.TrimSpace(call.Model) != "" {
+		args = append(args, "--model", call.Model)
+	}
+	if strings.TrimSpace(call.Effort) != "" {
+		args = append(args, "--config", `model_reasoning_effort="`+call.Effort+`"`)
+	}
+	if call.AllowOutsideGit {
+		args = append(args, "--skip-git-repo-check")
+	}
+	args = append(args, "-")
+	return args
+}
+
+func prepareCodexFiles(call model.Call) (string, string, string, func(), error) {
+	baseDir := strings.TrimSpace(call.OutputDir)
+	if baseDir == "" {
+		baseDir = strings.TrimSpace(call.WorkspaceRoot)
+	}
+	if baseDir == "" {
+		baseDir = "."
+	}
+	if err := os.MkdirAll(baseDir, 0o755); err != nil {
+		return "", "", "", nil, err
+	}
+	ioDir, err := os.MkdirTemp(baseDir, "codex-io-")
+	if err != nil {
+		return "", "", "", nil, err
+	}
+	cleanup := func() {
+		_ = os.RemoveAll(ioDir)
+	}
+	var schemaPath string
+	if strings.TrimSpace(call.SchemaJSON) != "" {
+		schemaFile, err := os.CreateTemp(ioDir, "codex-schema-*.json")
+		if err != nil {
+			return "", "", "", cleanup, err
+		}
+		schemaPath = schemaFile.Name()
+		if _, err := schemaFile.WriteString(call.SchemaJSON); err != nil {
+			_ = schemaFile.Close()
+			cleanup()
+			return "", "", "", nil, err
+		}
+		if err := schemaFile.Close(); err != nil {
+			cleanup()
+			return "", "", "", nil, err
+		}
+	}
+	resultFile, err := os.CreateTemp(ioDir, "codex-result-*.json")
+	if err != nil {
+		cleanup()
+		return "", "", "", nil, err
+	}
+	resultPath := filepath.Clean(resultFile.Name())
+	if err := resultFile.Close(); err != nil {
+		cleanup()
+		return "", "", "", nil, err
+	}
+	return schemaPath, resultPath, ioDir, cleanup, nil
+}
+
+func classifyCLIError(provider string, runErr error, stderr string) error {
+	detail := strings.TrimSpace(stderr)
+	lower := strings.ToLower(detail)
+	switch {
+	case errors.Is(runErr, context.DeadlineExceeded), strings.Contains(lower, "timed out"):
+		return &DiagnosticError{Provider: provider, Kind: DiagnosticInvocation, Summary: "provider command timed out", Detail: detail}
+	case strings.Contains(lower, "auth"), strings.Contains(lower, "login"), strings.Contains(lower, "unauthorized"), strings.Contains(lower, "permission denied"), strings.Contains(lower, "api key"):
+		return &DiagnosticError{Provider: provider, Kind: DiagnosticAuth, Summary: "provider authentication failed", Detail: detail}
+	case strings.Contains(lower, "unknown option"), strings.Contains(lower, "unknown flag"), strings.Contains(lower, "unsupported"), strings.Contains(lower, "not supported"):
+		return &DiagnosticError{Provider: provider, Kind: DiagnosticCapability, Summary: "provider CLI does not support the required flags", Detail: detail}
+	default:
+		if detail == "" {
+			detail = runErr.Error()
+		}
+		return &DiagnosticError{Provider: provider, Kind: DiagnosticInvocation, Summary: "provider command failed", Detail: detail}
+	}
+}

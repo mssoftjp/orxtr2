@@ -1,47 +1,48 @@
-goal = "このリポジトリに、orxtr を参考にしつつ、より軽量でシンプルな Go 製 CLI アプリケーション `orxtr2` を実装する。入口は mission TOML ではなく文章ベースの依頼にし、ワークスペース設定のみを持ち、ワンショット実行に特化し、`.orxtr2/` で current 状態を管理し、フェーズ間コンテキストは直感的なファイルで接続する。ワークツリーに対応しつつ、履歴管理は持たない。"
+goal = "orxtr2 を codex-first の実働 CLI としてさらに harden し、進行表示、失敗時 state、provider preflight、generated file hygiene、verification、UX の不足をまとめて改善する。"
 
 tasks = [
-  "既存の orxtr を参照しつつ、軽量版として削るべき責務を明確にする",
-  "文章の依頼を内部的な詳細設計 JSON に落とす構造を作る",
-  "workspace-only config と `.orxtr2/current` レイアウトを実装する",
-  "LLM が次フェーズを選ぶシンプルなルーティング実行器を実装する",
-  "指定された phase catalog を既定値として持たせる",
-  "worktree 対応を追加し、metadata は `.orxtr2` 配下で管理する",
-  "doctor/init/run/show など最小限の CLI を用意する",
-  "テストと README を追加し、`go test ./...` が通る状態まで持っていく",
+  "run 中の status/current 表示が遅れて見える問題を直し、長い phase 実行中でも現在 phase と進捗が追えるようにする",
+  "run 失敗時や初期化失敗時の `.orxtr2/current` 管理を見直し、不要に prior state を消し飛ばさない設計へ寄せる",
+  "codex provider の preflight / capability / auth error surface を改善し、missing binary 以外の壊れ方でも診断しやすくする",
+  "inspect phase 由来の不要 warning を減らし、actionable でない noise を最終出力に流しすぎないようにする",
+  "doctor / show / run の UX をさらに磨き、current run の有無、config path、worktree 実行 root など必要情報を素直に見せる",
+  "generated file hygiene を整え、`.orxtr2/current`, build artifact, smoke residue などが repo に紛れ込みにくい状態にする",
+  "workspace-only config の扱いを再確認し、checked-in example と runtime-generated file の境界を整理する",
+  "acceptance default の Go workspace heuristic を見直し、過度に `./cmd/orxtr2` 固定へ依存しない形に寄せるか、少なくとも明確に制約化する",
+  "lightweight codex smoke path を強化し、単に artifact があるだけでなく final state と実ファイル変化まで確認する",
+  "不足している unit / regression tests を追加し、`go test ./...` と `go build ./cmd/orxtr2` を通す",
 ]
 
 done_criteria = [
-  "`cmd/orxtr2` から起動できる Go CLI になっている",
-  "依頼の入口が文章ベースであり、mission TOML を利用者に要求しない",
-  "設定が workspace-only で `.orxtr2/config.json` など単一系統にまとまっている",
-  "current 実行状態が `.orxtr2/current/` にまとまり、phase outputs が人に追いやすい",
-  "デフォルト phase catalog として `plan1, plan2, implement, check, review, fix, review2, fix2, acceptance` を持つ",
-  "フェーズ遷移が固定直列ではなく、router LLM による判断で次フェーズを選べる",
-  "履歴の永続管理を持たず、current 実行のみを扱う",
-  "git リポジトリでは worktree を使える。非 git では in-place 実行にフォールバックできる",
-  "README に設計意図と使い方、制約が簡潔にまとまっている",
+  "show status が長い phase 実行中でも current phase / step を自然に反映する",
+  "run 失敗時に `.orxtr2/current` が不必要に空になる、または prior state を無条件に消す挙動が緩和されている",
+  "codex provider で missing binary 以外の代表的 failure が今より診断しやすいエラーに変わる",
+  "inspect planning/review 由来の不要 warning が減り、最終出力に actionable でないノイズが残りにくい",
+  "doctor / show の出力がより完成度高く、current run 不在時と run 中の両方でわかりやすい",
+  "generated runtime files と repo-managed files の境界が整理され、少なくとも `.gitignore` と README が整合する",
+  "lightweight codex smoke test が final state / concrete file change まで確認する",
   "`go test ./...` が成功する",
+  "`go build ./cmd/orxtr2` が成功する",
 ]
 
 allowed_assumptions = [
   "参照元として `/Users/hidetoshi/Documents/Projects/orxtr` を read-only で見てよい",
-  "この repo には初期状態として一部スキャフォールドが存在する可能性があるため、必要なら見直してよい",
-  "ミッション実行時点では `claude` より `codex` の方が実行可能性が高い",
+  "今回も codex を唯一の first-class provider として扱ってよい",
+  "lightweight verification では `gpt-5.4-mini` を優先してよい",
 ]
 
 forbidden_actions = [
   "このワークスペース外へ書き込まない",
   "他ディレクトリの既存ファイルを変更しない",
-  "不要な共通設定レイヤーや履歴管理機構を持ち込まない",
-  "過剰に複雑な抽象化や永続状態を追加しない",
-  "ユーザー入口として mission TOML を要求する設計にしない",
+  "履歴管理や resume 機構を追加しない",
+  "未完成な multi-provider 対応を広げない",
+  "軽い改善のために過剰な抽象化や長大な新規 subsystem を追加しない",
 ]
 
 escalation_triggers = [
-  "claude を必須とする実装にした結果、ローカル環境では実行不能になる場合",
-  "git worktree を `.orxtr2` 直下へ物理配置する案が git 制約上成立しない場合",
-  "既存スキャフォールドを活かすより捨てて作り直した方が明確に安全な場合",
+  "current state を atomic に扱うには `.orxtr2/current` 以外に staging layout が必要で、設計判断が割れる場合",
+  "codex provider の preflight 強化が現状 CLI 制約で大きな実装負担になる場合",
+  "Go workspace acceptance heuristic を一般化するには product scope を超えるほど複雑化する場合",
 ]
 
 auto_response_policy = [
@@ -51,65 +52,38 @@ auto_response_policy = [
   "keep shell output small and never dump large files in full",
 ]
 
-token_budget_total = 30000000
+token_budget_total = 22000000
 on_budget_exhausted = "pause"
 
 [[phases]]
-name = "plan1"
+name = "plan"
 provider = "codex"
 model = "gpt-5.4"
 effort = "high"
 mode = "inspect"
-outputs = ["plan1.md"]
+outputs = ["plan.md"]
 max_auto_continue = 2
-token_budget_total = 4000000
+token_budget_total = 3000000
 on_budget_exhausted = "pause"
 prompt = """
-このリポジトリを調査し、軽量版 orxtr2 の全体像を整理してください。
+この repository の現状を前提に、hardening round の計画を作ってください。
 
-要件:
-- 入口は文章ベースの依頼
-- 内部では構造化された詳細設計を保持する
-- workspace-only config
-- `.orxtr2/current/` に current 実行状態を集約
-- フェーズ間コンテキストは人間が追いやすいファイル
-- 履歴管理は不要
-- worktree 対応
+重点論点:
+1. run 中 status 表示の遅れ
+2. failure 時の current state 破壊リスク
+3. codex provider の preflight / diagnostics
+4. inspect warnings の雑音
+5. doctor/show UX
+6. generated file hygiene と `.gitignore`
+7. lightweight codex smoke test の弱さ
+8. acceptance default heuristic の妥当性
 
-まず既存ファイルを確認し、すでに入っているスキャフォールドの扱いも判断してください。
-調査時は出力を小さく保ち、巨大ファイル全文や大量一覧を出さず、必要な範囲だけ読んでください。
-`.git/*`, `coverage.out`, `.DS_Store` のようなノイズは基本的に無視してください。
-
-plan1.md には以下を書いてください:
-1. 軽量化の方針
-2. 主要ディレクトリ/責務
-3. current 実行レイアウト案
-4. provider/router/worktree の扱い
-5. 実装順序
-"""
-
-[[phases]]
-name = "plan2"
-provider = "codex"
-model = "gpt-5.4"
-effort = "high"
-mode = "inspect"
-inputs = ["plan1.md"]
-outputs = ["plan2.md"]
-max_auto_continue = 2
-token_budget_total = 4000000
-on_budget_exhausted = "pause"
-prompt = """
-plan1.md を前提に、実装レベルまで詳細を詰めてください。
-
-plan2.md には以下を書いてください:
-1. CLI コマンド構成
-2. config schema
-3. run state schema
-4. phase catalog schema
-5. router の判断材料と安全策
-6. worktree fallback の方針
-7. テスト計画
+plan.md には:
+1. 優先順位つきの作業項目
+2. 具体的な不足点の列挙
+3. 変更対象ファイル
+4. verification 計画
+を書いてください。
 """
 
 [[phases]]
@@ -118,84 +92,56 @@ provider = "codex"
 model = "gpt-5.4"
 effort = "medium"
 mode = "mutate"
-inputs = ["plan1.md", "plan2.md"]
+inputs = ["plan.md"]
 outputs = ["implement.md"]
-max_auto_continue = 4
+max_auto_continue = 5
 token_budget_total = 12000000
 on_budget_exhausted = "pause"
 prompt = """
-plan1.md と plan2.md に従って実装してください。
+plan.md に従って実装してください。
 
-要件:
-- Go 製 CLI を動く形まで作る
-- 文章依頼 -> internal mission/detail JSON 化
-- `.orxtr2/config.json` を workspace-only config とする
-- `.orxtr2/current/` に request, mission, context, phases, router, status をまとめる
-- default phase catalog に plan1/plan2/implement/check/review/fix/review2/fix2/acceptance を持たせる
-- router LLM が次フェーズを選ぶ
-- worktree 対応を入れる
-- README も更新する
+今回の重点:
+- status/progress が run 中に自然に見えること
+- current state の扱いを今より安全にすること
+- codex diagnostics を改善すること
+- generated file / .gitignore / README の整合
+- lightweight codex smoke test の強化
 
-既存スキャフォールドが要件に合わない場合は整理してよいです。
+README とテストも必要に応じて更新してください。
 
-implement.md には変更内容、主要判断、未解決点を書いてください。
-"""
-
-[[phases]]
-name = "check"
-provider = "codex"
-model = "gpt-5.4"
-effort = "medium"
-mode = "inspect"
-inputs = ["plan1.md", "plan2.md", "implement.md"]
-outputs = ["check.md"]
-max_auto_continue = 3
-token_budget_total = 4000000
-on_budget_exhausted = "pause"
-on_insufficient = "rework"
-rework_target = "implement"
-prompt = """
-実装が要件を満たしているか確認してください。
-
-特に見る点:
-- 入口が mission TOML ではなく文章ベースになっているか
-- config が workspace-only か
-- `.orxtr2/current/` の構成が直感的か
-- history を持ち込んでいないか
-- phase catalog と router の関係がシンプルか
-- worktree 対応が破綻していないか
-
-check.md には:
-- 満たしている点
-- 不足/未達
-- 再実装が必要な理由
-を書いてください。未達があるなら insufficient にしてください。
+implement.md には:
+1. 直した不足点
+2. 変更内容
+3. verification 実施内容
+4. まだ残る制約
+を書いてください。
 """
 
 [[phases]]
 name = "review"
 provider = "codex"
-model = "gpt-5.4"
+model = "gpt-5.4-mini"
 effort = "medium"
 mode = "inspect"
-inputs = ["plan1.md", "plan2.md", "implement.md", "check.md"]
+inputs = ["plan.md", "implement.md"]
 outputs = ["review.md"]
 max_auto_continue = 3
-token_budget_total = 4000000
+token_budget_total = 3000000
 on_budget_exhausted = "pause"
 on_insufficient = "rework"
 rework_target = "implement"
 prompt = """
-コードレビュー観点で確認してください。
+変更をレビューしてください。
 
-優先順位:
-- 実行不能バグ
-- worktree や path 管理の破綻
-- config/load/save の抜け
-- provider 呼び出しの不整合
-- テスト不足
+重点:
+- status/progress 修正が本当に効いているか
+- current state 管理の regressions がないか
+- provider diagnostics の改善が中途半端でないか
+- generated file hygiene と README の説明が一致しているか
+- smoke test がまだ弱くないか
 
-review.md には findings first, summary second で書いてください。
+review.md は findings first, summary second で書いてください。
+問題が残るなら insufficient にしてください。
 """
 
 [[phases]]
@@ -204,46 +150,34 @@ provider = "codex"
 model = "gpt-5.4"
 effort = "medium"
 mode = "mutate"
-inputs = ["implement.md", "check.md", "review.md"]
+inputs = ["implement.md", "review.md"]
 outputs = ["fix.md"]
 max_auto_continue = 3
-token_budget_total = 6000000
+token_budget_total = 2500000
 on_budget_exhausted = "pause"
 prompt = """
-check.md と review.md の妥当な指摘を修正してください。
-fix.md に修正内容を書いてください。
+review.md の妥当な指摘を修正してください。
+fix.md に修正内容と残リスクを書いてください。
 """
 
 [[phases]]
-name = "review2"
+name = "acceptance"
 provider = "codex"
-model = "gpt-5.4"
+model = "gpt-5.4-mini"
 effort = "medium"
 mode = "inspect"
 inputs = ["implement.md", "fix.md"]
-outputs = ["review2.md"]
+outputs = ["acceptance.md"]
 max_auto_continue = 2
-token_budget_total = 3000000
+token_budget_total = 1500000
 on_budget_exhausted = "pause"
-on_insufficient = "rework"
-rework_target = "fix"
 prompt = """
-fix 後の状態を再レビューしてください。残件があれば review2.md に具体的に書いてください。
-問題が残るなら insufficient にしてください。
-"""
+最終確認をしてください。
 
-[[phases]]
-name = "fix2"
-provider = "codex"
-model = "gpt-5.4"
-effort = "medium"
-mode = "mutate"
-inputs = ["fix.md", "review2.md"]
-outputs = ["fix2.md"]
-max_auto_continue = 2
-token_budget_total = 4000000
-on_budget_exhausted = "pause"
-prompt = """
-review2.md の妥当な指摘を修正してください。
-fix2.md に最終修正内容を書いてください。
+必須:
+- `go test ./...`
+- `go build ./cmd/orxtr2`
+
+可能なら lightweight codex smoke path の妥当性も確認してください。
+acceptance.md には結果要約と残制約だけを書いてください。
 """
