@@ -3,6 +3,7 @@ package phase
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -199,13 +200,25 @@ func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) 
 		}
 
 		acceptanceFailed := phaseCfg.Name == "acceptance" && result.TaskState != "done"
-		decision, routeErr := r.decideNext(ctx, opts.Config.Router, detail, status, resolvedPhases, handoff, resultPath, artifactPaths, phaseCfg.Name, result.TaskState, acceptanceFailed, executionRoot)
-		if routeErr != nil {
-			decision = router.Fallback(phaseCfg.Name, result.TaskState, resolvedPhases, status.PhaseRuns, acceptanceFailed)
-			status.Warnings = append(status.Warnings, fmt.Sprintf("router fallback after %s: %s", phaseCfg.Name, routeErr))
-		} else if err := router.Validate(decision, resolvedPhases, status.PhaseRuns); err != nil {
-			decision = router.Fallback(phaseCfg.Name, result.TaskState, resolvedPhases, status.PhaseRuns, acceptanceFailed)
-			status.Warnings = append(status.Warnings, fmt.Sprintf("router fallback after %s: %s", phaseCfg.Name, err))
+		var decision router.Decision
+		if !acceptanceFailed {
+			if deterministic, ok := router.Deterministic(phaseCfg.Name, result.TaskState, resolvedPhases, status.PhaseRuns); ok {
+				deterministic.Source = "deterministic"
+				decision = deterministic
+			}
+		}
+		if decision.Decision == "" {
+			decision, err = r.decideNext(ctx, opts.Config.Router, detail, status, resolvedPhases, handoff, resultPath, artifactPaths, phaseCfg.Name, result.TaskState, acceptanceFailed, executionRoot)
+			if err != nil {
+				decision = router.Fallback(phaseCfg.Name, result.TaskState, resolvedPhases, status.PhaseRuns, acceptanceFailed)
+				status.Warnings = append(status.Warnings, fmt.Sprintf("router fallback after %s: %s", phaseCfg.Name, err))
+			} else {
+				decision.Source = "router"
+				if err := router.Validate(decision, resolvedPhases, status.PhaseRuns); err != nil {
+					decision = router.Fallback(phaseCfg.Name, result.TaskState, resolvedPhases, status.PhaseRuns, acceptanceFailed)
+					status.Warnings = append(status.Warnings, fmt.Sprintf("router fallback after %s: %s", phaseCfg.Name, err))
+				}
+			}
 		}
 		routePath := activeLayout.RouterDecisionPath(step)
 		if err := activeLayout.WriteJSON(routePath, decision); err != nil {
@@ -229,7 +242,7 @@ func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) 
 				TaskState:  decision.Decision,
 				SummaryMD:  firstNonEmpty(result.SummaryMD, decision.Reason),
 				NextAction: result.NextAction,
-				Questions:  append([]string{}, decision.Questions...),
+				Questions:  questionsForFinal(decision, result),
 				Warnings:   status.Warnings,
 			}
 			if final.TaskState == "done" && phaseCfg.Name == "acceptance" && result.TaskState == "done" {
@@ -306,31 +319,105 @@ func (r Runtime) decideNext(ctx context.Context, routerModel config.ModelConfig,
 }
 
 func runAcceptance(ctx context.Context, executionRoot, phaseDir, outputFile string, commands []string) (FinalResult, []string, error) {
-	var report []string
+	results := make([]acceptanceCommandResult, 0, len(commands))
 	taskState := "done"
 	for _, command := range commands {
 		cmd := exec.CommandContext(ctx, "sh", "-lc", command)
 		cmd.Dir = executionRoot
 		out, err := cmd.CombinedOutput()
-		report = append(report, "$ "+command, strings.TrimSpace(string(out)))
+		result := acceptanceCommandResult{
+			Command:  command,
+			Output:   strings.TrimSpace(string(out)),
+			Passed:   err == nil,
+			ExitCode: exitCodeFromError(err),
+		}
+		results = append(results, result)
 		if err != nil {
 			taskState = "retryable_error"
 		}
 	}
-	body := strings.TrimSpace(strings.Join(report, "\n\n"))
-	if body == "" {
-		body = "No acceptance commands configured."
-	}
+	summary := acceptanceSummary(taskState, executionRoot, results)
+	body := acceptanceArtifactBody(taskState, executionRoot, results)
 	artifactPath := filepath.Join(phaseDir, filepath.Base(outputFile))
 	if err := os.WriteFile(artifactPath, []byte(body+"\n"), 0o644); err != nil {
 		return FinalResult{}, nil, err
 	}
 	return FinalResult{
 		TaskState:  taskState,
-		SummaryMD:  body,
+		SummaryMD:  summary,
 		NextAction: "none",
 		Warnings:   nil,
 	}, []string{artifactPath}, nil
+}
+
+type acceptanceCommandResult struct {
+	Command  string
+	Output   string
+	Passed   bool
+	ExitCode int
+}
+
+func acceptanceSummary(taskState, executionRoot string, results []acceptanceCommandResult) string {
+	if len(results) == 0 {
+		return fmt.Sprintf("Acceptance was not run automatically because no acceptance commands were configured for %s.", executionRoot)
+	}
+	passed := 0
+	for _, result := range results {
+		if result.Passed {
+			passed++
+		}
+	}
+	if taskState == "done" {
+		return fmt.Sprintf("Acceptance passed in %s: %d/%d verification commands succeeded.", executionRoot, passed, len(results))
+	}
+	return fmt.Sprintf("Acceptance failed in %s: %d/%d verification commands succeeded.", executionRoot, passed, len(results))
+}
+
+func acceptanceArtifactBody(taskState, executionRoot string, results []acceptanceCommandResult) string {
+	var lines []string
+	lines = append(lines, "# Acceptance", "", "## Summary", acceptanceSummary(taskState, executionRoot, results), "", "## Verification Scope", fmt.Sprintf("- execution_root: `%s`", executionRoot))
+	if len(results) == 0 {
+		lines = append(lines, "", "## Residual Constraints", "- No acceptance commands were configured, so this run has no automatic verification transcript.")
+		return strings.TrimSpace(strings.Join(lines, "\n"))
+	}
+	lines = append(lines, fmt.Sprintf("- overall_status: `%s`", taskState), "", "## Verification Results")
+	for i, result := range results {
+		lines = append(lines,
+			fmt.Sprintf("%d. `%s`", i+1, result.Command),
+			fmt.Sprintf("   - status: `%s`", chooseAcceptance(result.Passed, "pass", "fail")),
+			fmt.Sprintf("   - exit_code: `%d`", result.ExitCode),
+		)
+		if strings.TrimSpace(result.Output) == "" {
+			lines = append(lines, "   - output: command produced no output")
+			continue
+		}
+		lines = append(lines, "   - output:", "", "```text", result.Output, "```")
+	}
+	lines = append(lines, "", "## Residual Constraints")
+	if taskState == "done" {
+		lines = append(lines, "- No additional acceptance constraints were left unresolved by the configured commands.")
+	} else {
+		lines = append(lines, "- At least one acceptance command failed. Inspect the failing command output above before promoting the run.")
+	}
+	return strings.TrimSpace(strings.Join(lines, "\n"))
+}
+
+func exitCodeFromError(err error) int {
+	if err == nil {
+		return 0
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return exitErr.ExitCode()
+	}
+	return -1
+}
+
+func chooseAcceptance(cond bool, yes, no string) string {
+	if cond {
+		return yes
+	}
+	return no
 }
 
 func buildPhasePrompt(detail request.Detail, phaseCfg config.PhaseConfig, status Status, paths layout.Layout) string {
@@ -483,6 +570,16 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
+}
+
+func questionsForFinal(decision router.Decision, result FinalResult) []string {
+	if len(decision.Questions) > 0 {
+		return append([]string{}, decision.Questions...)
+	}
+	if result.TaskState == "needs_input" && len(result.Questions) > 0 {
+		return append([]string{}, result.Questions...)
+	}
+	return nil
 }
 
 const finalSchema = `{"type":"object","additionalProperties":false,"properties":{"task_state":{"type":"string","enum":["done","needs_input","blocked","retryable_error"]},"summary_md":{"type":"string"},"next_action":{"type":"string"},"questions":{"type":"array","items":{"type":"string"}},"warnings":{"type":"array","items":{"type":"string"}},"artifacts":{"type":"object","additionalProperties":{"type":"string"}}},"required":["task_state","summary_md","next_action","questions","warnings"]}`

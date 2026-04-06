@@ -10,9 +10,10 @@ import (
 )
 
 const (
-	DirName  = ".orxtr2"
-	FileName = "config.json"
-	Version  = 1
+	DirName        = ".orxtr2"
+	FileName       = "config.json"
+	SampleFileName = "config.sample.json"
+	Version        = 1
 )
 
 type ModelConfig struct {
@@ -41,7 +42,8 @@ type WorktreeConfig struct {
 }
 
 type AcceptanceConfig struct {
-	Commands []string `json:"commands"`
+	Commands  []string `json:"commands"`
+	Heuristic string   `json:"heuristic,omitempty"`
 }
 
 type Config struct {
@@ -52,6 +54,11 @@ type Config struct {
 	Worktree        WorktreeConfig   `json:"worktree"`
 	Acceptance      AcceptanceConfig `json:"acceptance"`
 	Phases          []PhaseConfig    `json:"phases"`
+}
+
+type Source struct {
+	Kind string `json:"kind"`
+	Path string `json:"path"`
 }
 
 func Default(workspaceRoot string) Config {
@@ -73,7 +80,8 @@ func Default(workspaceRoot string) Config {
 			BranchPrefix: "orxtr2/",
 		},
 		Acceptance: AcceptanceConfig{
-			Commands: detectAcceptanceCommands(workspaceRoot),
+			Commands:  detectAcceptanceCommands(workspaceRoot),
+			Heuristic: detectAcceptanceHeuristic(workspaceRoot),
 		},
 		Phases: defaultPhases(),
 	}
@@ -91,18 +99,54 @@ func defaultPhases() []PhaseConfig {
 func detectAcceptanceCommands(workspaceRoot string) []string {
 	if _, err := os.Stat(filepath.Join(workspaceRoot, "go.mod")); err == nil {
 		commands := []string{"go test ./..."}
-		buildTarget := "./..."
-		if info, err := os.Stat(filepath.Join(workspaceRoot, "cmd", "orxtr2")); err == nil && info.IsDir() {
-			buildTarget = "./cmd/orxtr2"
-		}
-		commands = append(commands, "go build "+buildTarget)
+		commands = append(commands, "go build "+detectGoBuildTarget(workspaceRoot))
 		return commands
 	}
 	return nil
 }
 
+func detectAcceptanceHeuristic(workspaceRoot string) string {
+	if _, err := os.Stat(filepath.Join(workspaceRoot, "go.mod")); err == nil {
+		target := detectGoBuildTarget(workspaceRoot)
+		switch target {
+		case "./cmd/orxtr2":
+			return "Go workspace detected: prefer go test ./... and go build ./cmd/orxtr2 because cmd/orxtr2 is present."
+		case "./...":
+			return "Go workspace detected: use go test ./... and go build ./... because there is no single cmd/* target to prefer."
+		default:
+			return fmt.Sprintf("Go workspace detected: use go test ./... and go build %s because it is the only cmd/* target.", target)
+		}
+	}
+	return "No default acceptance heuristic matched; acceptance commands are empty until configured."
+}
+
+func detectGoBuildTarget(workspaceRoot string) string {
+	cmdRoot := filepath.Join(workspaceRoot, "cmd")
+	if info, err := os.Stat(filepath.Join(cmdRoot, "orxtr2")); err == nil && info.IsDir() {
+		return "./cmd/orxtr2"
+	}
+	entries, err := os.ReadDir(cmdRoot)
+	if err != nil {
+		return "./..."
+	}
+	var candidates []string
+	for _, entry := range entries {
+		if entry.IsDir() {
+			candidates = append(candidates, entry.Name())
+		}
+	}
+	if len(candidates) == 1 {
+		return "./cmd/" + candidates[0]
+	}
+	return "./..."
+}
+
 func Path(workspaceRoot string) string {
 	return filepath.Join(workspaceRoot, DirName, FileName)
+}
+
+func SamplePath(workspaceRoot string) string {
+	return filepath.Join(workspaceRoot, DirName, SampleFileName)
 }
 
 func Init(workspaceRoot string, force bool) (Config, error) {
@@ -123,7 +167,38 @@ func Init(workspaceRoot string, force bool) (Config, error) {
 }
 
 func Load(workspaceRoot string) (Config, error) {
-	data, err := os.ReadFile(Path(workspaceRoot))
+	cfg, _, err := LoadResolved(workspaceRoot)
+	return cfg, err
+}
+
+func LoadResolved(workspaceRoot string) (Config, Source, error) {
+	source := Source{Kind: "default"}
+	path := Path(workspaceRoot)
+	if _, err := os.Stat(path); err == nil {
+		cfg, err := loadPath(path, workspaceRoot)
+		if err != nil {
+			return Config{}, Source{Kind: "workspace_config", Path: path}, err
+		}
+		return cfg, Source{Kind: "workspace_config", Path: path}, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return Config{}, Source{Kind: "workspace_config", Path: path}, err
+	}
+	samplePath := SamplePath(workspaceRoot)
+	if _, err := os.Stat(samplePath); err == nil {
+		cfg, err := loadPath(samplePath, workspaceRoot)
+		if err != nil {
+			return Config{}, Source{Kind: "sample", Path: samplePath}, err
+		}
+		return cfg, Source{Kind: "sample", Path: samplePath}, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return Config{}, Source{Kind: "sample", Path: samplePath}, err
+	}
+	cfg := Default(workspaceRoot)
+	return cfg, source, nil
+}
+
+func loadPath(path, workspaceRoot string) (Config, error) {
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return Config{}, err
 	}
@@ -221,6 +296,9 @@ func applyDefaults(cfg *Config, workspaceRoot string) {
 	}
 	if len(cfg.Acceptance.Commands) == 0 {
 		cfg.Acceptance.Commands = def.Acceptance.Commands
+	}
+	if strings.TrimSpace(cfg.Acceptance.Heuristic) == "" {
+		cfg.Acceptance.Heuristic = def.Acceptance.Heuristic
 	}
 	if len(cfg.Phases) == 0 {
 		cfg.Phases = def.Phases

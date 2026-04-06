@@ -1,0 +1,71 @@
+{
+  "version": 1,
+  "default_provider": "codex",
+  "compiler": {
+    "provider": "codex",
+    "model": "gpt-5.4",
+    "effort": "high"
+  },
+  "router": {
+    "provider": "codex",
+    "model": "gpt-5.4",
+    "effort": "high"
+  },
+  "worktree": {
+    "enabled": true,
+    "branch_prefix": "orxtr2/"
+  },
+  "acceptance": {
+    "commands": [
+      "go test ./...",
+      "go build ./cmd/orxtr2"
+    ]
+  },
+  "phases": [
+    {
+      "name": "plan",
+      "kind": "agent",
+      "mode": "inspect",
+      "provider": "codex",
+      "model": "gpt-5.4",
+      "effort": "high",
+      "purpose": "Shape the approach",
+      "instructions": "Review the request, constraints, target files, and verification needs. Produce a concise execution plan.",
+      "output_file": "plan.md",
+      "max_runs": 1
+    },
+    {
+      "name": "implement",
+      "kind": "agent",
+      "mode": "mutate",
+      "provider": "codex",
+      "model": "gpt-5.4",
+      "effort": "medium",
+      "purpose": "Implement the change",
+      "instructions": "Implement the requested behavior, update docs and tests as needed, and summarize the concrete changes.",
+      "output_file": "implement.md",
+      "max_runs": 3
+    },
+    {
+      "name": "review",
+      "kind": "agent",
+      "mode": "inspect",
+      "provider": "codex",
+      "model": "gpt-5.4-mini",
+      "effort": "medium",
+      "purpose": "Review the result",
+      "instructions": "Review the current changes with a bug, regression, and missing-test focus. Keep it concise and actionable.",
+      "output_file": "review.md",
+      "max_runs": 2
+    },
+    {
+      "name": "acceptance",
+      "kind": "command",
+      "mode": "command",
+      "purpose": "Run acceptance commands",
+      "instructions": "Run the configured acceptance commands in the execution root.",
+      "output_file": "acceptance.md",
+      "max_runs": 2
+    }
+  ]
+}

@@ -17,6 +17,7 @@ import (
 	"github.com/mssoftjp/orxtr2/internal/model"
 	"github.com/mssoftjp/orxtr2/internal/phase"
 	"github.com/mssoftjp/orxtr2/internal/provider"
+	"github.com/mssoftjp/orxtr2/internal/router"
 	"github.com/mssoftjp/orxtr2/internal/workspace"
 )
 
@@ -41,7 +42,7 @@ func (a App) Run(ctx context.Context, args []string, stdout, stderr io.Writer) i
 	case "init":
 		return a.runInit(args[1:], stdout, stderr)
 	case "doctor":
-		return a.runDoctor(ctx, stdout, stderr)
+		return a.runDoctor(ctx, args[1:], stdout, stderr)
 	case "run":
 		return a.runRun(ctx, args[1:], stdout, stderr)
 	case "show":
@@ -70,68 +71,72 @@ func (a App) runInit(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	fmt.Fprintf(stdout, "initialized %s with %d phases\n", config.Path(ws.Root), len(cfg.Phases))
+	fmt.Fprintf(stdout, "initialized workspace config %s with %d phases\n", config.Path(ws.Root), len(cfg.Phases))
 	return 0
 }
 
-func (a App) runDoctor(ctx context.Context, stdout, stderr io.Writer) int {
+func (a App) runDoctor(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	jsonOut := fs.Bool("json", false, "emit machine-readable JSON")
+	if err := fs.Parse(args); err != nil {
+		return 1
+	}
 	wd, _ := os.Getwd()
 	ws, err := workspace.Resolve(ctx, wd)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	cfg, cfgErr := config.Load(ws.Root)
-	if cfgErr != nil {
-		if !errors.Is(cfgErr, os.ErrNotExist) {
-			fmt.Fprintf(stderr, "config error: %s\n", cfgErr)
-			return 1
-		}
-		cfg = config.Default(ws.Root)
+	cfg, source, cfgErr := config.LoadResolved(ws.Root)
+	if cfgErr == nil {
+		cfgErr = config.Validate(cfg)
 	}
-	if err := config.Validate(cfg); err != nil {
-		fmt.Fprintln(stderr, err)
-		return 1
+	if cfgErr != nil {
+		cfg = config.Default(ws.Root)
 	}
 	phases := config.ResolvePhases(cfg)
 	l := layout.New(ws.Root)
 	status, _ := readStatus(l.StatusPath)
 	wt, _ := readWorktree(l.WorktreePath)
-	fmt.Fprintf(stdout, "workspace: %s\n", ws.Root)
-	fmt.Fprintf(stdout, "invocation_cwd: %s\n", ws.InvocationCWD)
-	fmt.Fprintf(stdout, "git_repo: %v\n", ws.IsGitRepo)
-	fmt.Fprintf(stdout, "config: %s (%s)\n", choose(cfgErr == nil, "loaded", "default"), config.Path(ws.Root))
-	primaryProvider := cfg.DefaultProvider
-	primaryStatus := "ok"
-	if err := a.Broker.Check(ctx, primaryProvider); err != nil {
-		primaryStatus = provider.Describe(err)
-	}
-	fmt.Fprintf(stdout, "provider: %s (%s)\n", primaryProvider, primaryStatus)
-	if extras := additionalProviders(cfg, phases); len(extras) > 0 {
-		fmt.Fprintf(stdout, "providers_additional: %s\n", strings.Join(extras, ", "))
-	}
-	fmt.Fprintf(stdout, "flow: %s\n", strings.Join(phaseNames(phases), " -> "))
-	if status == nil {
-		fmt.Fprintln(stdout, "current_run: none")
-	} else {
-		fmt.Fprintf(stdout, "current_run: %s phase=%s step=%d/%d\n", status.RunState, status.CurrentPhase, status.PhaseIndex, status.TotalPhases)
-	}
-	if wt != nil {
-		fmt.Fprintf(stdout, "execution_root: %s\n", wt.ExecutionRoot)
-		if strings.TrimSpace(wt.ManagedRoot) != "" {
-			fmt.Fprintf(stdout, "worktree: %s (%s)\n", wt.Mode, wt.ManagedRoot)
-		} else {
-			fmt.Fprintf(stdout, "worktree: %s\n", wt.Mode)
+	report := a.doctorReport(ctx, ws, cfg, source, cfgErr, phases, status, wt, l)
+	if *jsonOut {
+		if code := writeJSON(stdout, stderr, report); code != 0 {
+			return code
 		}
-	} else if ws.IsGitRepo && cfg.Worktree.Enabled {
-		fmt.Fprintln(stdout, "worktree: auto")
-	} else {
-		fmt.Fprintln(stdout, "worktree: in_place")
+		if cfgErr != nil {
+			return 1
+		}
+		return 0
 	}
-	if len(cfg.Acceptance.Commands) == 0 {
+	if cfgErr != nil {
+		fmt.Fprintf(stderr, "config error (%s): %s\n", sourceLabel(source.Kind), cfgErr)
+		return 1
+	}
+	fmt.Fprintf(stdout, "workspace_root: %s\n", report.WorkspaceRoot)
+	fmt.Fprintf(stdout, "invocation_cwd: %s\n", report.InvocationCWD)
+	fmt.Fprintf(stdout, "execution_root: %s\n", firstOrNone(report.ExecutionRoot))
+	fmt.Fprintf(stdout, "git_repo: %v\n", report.GitRepo)
+	fmt.Fprintf(stdout, "config_source: %s (%s)\n", sourceLabel(report.ConfigSource.Kind), firstOrNone(report.ConfigSource.Path))
+	fmt.Fprintf(stdout, "config_sample: %s\n", report.ConfigSamplePath)
+	for _, health := range report.ProviderHealth {
+		fmt.Fprintf(stdout, "provider[%s]: %s\n", health.Provider, provider.HumanStatus(health))
+	}
+	fmt.Fprintf(stdout, "flow: %s\n", strings.Join(report.Flow, " -> "))
+	if !report.CurrentRun.Present {
+		fmt.Fprintf(stdout, "current_run: none (%s)\n", report.CurrentRun.StatusPath)
+	} else {
+		fmt.Fprintf(stdout, "current_run: %s phase=%s step=%d/%d task_state=%s\n", report.CurrentRun.RunState, report.CurrentRun.CurrentPhase, report.CurrentRun.PhaseIndex, report.CurrentRun.TotalPhases, firstOrNone(report.CurrentRun.TaskState))
+	}
+	fmt.Fprintf(stdout, "worktree: %s\n", worktreeSummary(report.Worktree))
+	fmt.Fprintf(stdout, "backup: %s\n", report.Backup.Summary)
+	if len(report.Acceptance.Commands) == 0 {
 		fmt.Fprintln(stdout, "acceptance: none")
 	} else {
-		fmt.Fprintf(stdout, "acceptance: %s\n", strings.Join(cfg.Acceptance.Commands, " | "))
+		fmt.Fprintf(stdout, "acceptance: %s\n", strings.Join(report.Acceptance.Commands, " | "))
+	}
+	if strings.TrimSpace(report.Acceptance.Heuristic) != "" {
+		fmt.Fprintf(stdout, "acceptance_reason: %s\n", report.Acceptance.Heuristic)
 	}
 	return 0
 }
@@ -156,14 +161,10 @@ func (a App) runRun(ctx context.Context, args []string, stdout, stderr io.Writer
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	cfg, err := config.Load(ws.Root)
+	cfg, cfgSource, err := config.LoadResolved(ws.Root)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			cfg = config.Default(ws.Root)
-		} else {
-			fmt.Fprintln(stderr, err)
-			return 1
-		}
+		fmt.Fprintf(stderr, "config error (%s): %s\n", sourceLabel(cfgSource.Kind), err)
+		return 1
 	}
 	if *providerOverride != "" {
 		cfg.DefaultProvider = *providerOverride
@@ -187,7 +188,7 @@ func (a App) runRun(ctx context.Context, args []string, stdout, stderr io.Writer
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "run failed: %s\n", err)
-		fmt.Fprintln(stderr, "inspect the current state with: orxtr2 show status")
+		fmt.Fprintln(stderr, "inspect the current state with: orxtr2 show status or orxtr2 show router --json")
 		return 1
 	}
 	fmt.Fprintf(stdout, "%s\n", result.SummaryMD)
@@ -206,9 +207,17 @@ func (a App) runShow(args []string, stdout, stderr io.Writer) int {
 	}
 	l := layout.New(ws.Root)
 	view := "status"
-	if len(args) > 0 {
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		view = args[0]
+		args = args[1:]
 	}
+	fs := flag.NewFlagSet("show", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	jsonOut := fs.Bool("json", false, "emit machine-readable JSON")
+	if err := fs.Parse(args); err != nil {
+		return 1
+	}
+	cfg, source, cfgErr := config.LoadResolved(ws.Root)
 	switch view {
 	case "status":
 		status, err := readStatus(l.StatusPath)
@@ -216,50 +225,82 @@ func (a App) runShow(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
-		if status == nil {
-			fmt.Fprintf(stdout, "no current run (%s)\n", l.StatusPath)
-			return 0
-		}
 		wt, err := readWorktree(l.WorktreePath)
 		if err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
-		fmt.Fprintf(stdout, "state: %s\n", status.RunState)
-		fmt.Fprintf(stdout, "task_state: %s\n", firstOrNone(status.TaskState))
-		fmt.Fprintf(stdout, "phase: %s (%d/%d)\n", firstOrNone(status.CurrentPhase), status.PhaseIndex, status.TotalPhases)
-		fmt.Fprintf(stdout, "updated_at: %s\n", firstOrNone(status.UpdatedAt))
-		fmt.Fprintf(stdout, "config: %s\n", config.Path(ws.Root))
-		if wt != nil {
-			fmt.Fprintf(stdout, "execution_root: %s\n", firstOrNone(status.ExecutionRoot))
-			if strings.TrimSpace(status.WorktreeRoot) != "" {
-				fmt.Fprintf(stdout, "worktree: %s (%s)\n", firstOrNone(status.WorktreeMode), status.WorktreeRoot)
-			} else {
-				fmt.Fprintf(stdout, "worktree: %s\n", firstOrNone(status.WorktreeMode))
-			}
+		report := a.statusReport(context.Background(), ws, cfg, source, cfgErr, l, status, wt)
+		if *jsonOut {
+			return writeJSON(stdout, stderr, report)
 		}
-		fmt.Fprintf(stdout, "summary: %s\n", firstOrNone(status.Summary))
+		if !report.CurrentRun.Present {
+			fmt.Fprintf(stdout, "no current run (%s)\n", report.CurrentRun.StatusPath)
+			return 0
+		}
+		fmt.Fprintf(stdout, "workspace_root: %s\n", report.WorkspaceRoot)
+		fmt.Fprintf(stdout, "invocation_cwd: %s\n", report.InvocationCWD)
+		fmt.Fprintf(stdout, "execution_root: %s\n", firstOrNone(report.ExecutionRoot))
+		fmt.Fprintf(stdout, "config_source: %s (%s)\n", sourceLabel(report.ConfigSource.Kind), firstOrNone(report.ConfigSource.Path))
+		if strings.TrimSpace(report.ConfigSource.Error) != "" {
+			fmt.Fprintf(stdout, "config_error: %s\n", report.ConfigSource.Error)
+		}
+		fmt.Fprintf(stdout, "state: %s\n", report.CurrentRun.RunState)
+		fmt.Fprintf(stdout, "task_state: %s\n", firstOrNone(report.CurrentRun.TaskState))
+		fmt.Fprintf(stdout, "phase: %s (%d/%d)\n", firstOrNone(report.CurrentRun.CurrentPhase), report.CurrentRun.PhaseIndex, report.CurrentRun.TotalPhases)
+		fmt.Fprintf(stdout, "worktree: %s\n", worktreeSummary(report.Worktree))
+		fmt.Fprintf(stdout, "backup: %s\n", report.Backup.Summary)
+		fmt.Fprintf(stdout, "updated_at: %s\n", firstOrNone(report.CurrentRun.UpdatedAt))
+		fmt.Fprintf(stdout, "summary: %s\n", firstOrNone(report.CurrentRun.Summary))
 		return 0
 	case "detail":
 		return printCurrentFile(stdout, stderr, l.DetailPath, "no current run detail")
 	case "config":
-		return printFile(stdout, stderr, config.Path(ws.Root))
+		path := source.Path
+		if strings.TrimSpace(path) == "" {
+			path = config.Path(ws.Root)
+		}
+		return printFile(stdout, stderr, path)
 	case "router":
-		return printCurrentFile(stdout, stderr, l.LatestRouterPath, "no current router decision")
+		decision, err := readRouterDecision(l.LatestRouterPath)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		if decision == nil {
+			if *jsonOut {
+				return writeJSON(stdout, stderr, routerReport{Version: 1, Path: l.LatestRouterPath, Router: routerView{Present: false, Path: l.LatestRouterPath, Questions: []string{}}})
+			}
+			fmt.Fprintln(stdout, "no current router decision")
+			return 0
+		}
+		if *jsonOut {
+			return writeJSON(stdout, stderr, routerReport{Version: 1, Path: l.LatestRouterPath, Router: newRouterView(l.LatestRouterPath, decision)})
+		}
+		fmt.Fprintf(stdout, "decision: %s\n", decision.Decision)
+		fmt.Fprintf(stdout, "next_phase: %s\n", firstOrNone(decision.NextPhase))
+		fmt.Fprintf(stdout, "source: %s\n", firstOrNone(decision.Source))
+		fmt.Fprintf(stdout, "reason: %s\n", firstOrNone(decision.Reason))
+		if len(decision.Questions) > 0 {
+			fmt.Fprintf(stdout, "questions: %s\n", strings.Join(decision.Questions, " | "))
+		}
+		fmt.Fprintf(stdout, "path: %s\n", l.LatestRouterPath)
+		return 0
 	case "phase":
-		if len(args) < 2 {
+		rest := fs.Args()
+		if len(rest) < 1 {
 			fmt.Fprintln(stderr, "show phase <name>")
 			return 1
 		}
-		matches, _ := filepath.Glob(filepath.Join(l.PhasesDir, "*-"+args[1]))
+		matches, _ := filepath.Glob(filepath.Join(l.PhasesDir, "*-"+rest[0]))
 		if len(matches) == 0 {
-			fmt.Fprintf(stdout, "no current phase output for %s\n", args[1])
+			fmt.Fprintf(stdout, "no current phase output for %s\n", rest[0])
 			return 0
 		}
-		fmt.Fprintln(stdout, matches[len(matches)-1])
+		fmt.Fprintf(stdout, "latest phase output for %s: %s\n", rest[0], matches[len(matches)-1])
 		return 0
 	default:
-		fmt.Fprintln(stderr, "show [status|detail|config|router|phase <name>]")
+		fmt.Fprintln(stderr, "show [status|detail|config|router|phase <name>] [--json]")
 		return 1
 	}
 }
@@ -389,9 +430,12 @@ func readWorktree(path string) (*phaseWorktreeInfo, error) {
 }
 
 type phaseWorktreeInfo struct {
-	Mode          string `json:"mode"`
-	ExecutionRoot string `json:"execution_root"`
-	ManagedRoot   string `json:"managed_root"`
+	Mode             string `json:"mode"`
+	ExecutionRoot    string `json:"execution_root"`
+	ManagedRoot      string `json:"managed_root"`
+	FallbackReason   string `json:"fallback_reason"`
+	CleanupOnNextRun bool   `json:"cleanup_on_next_run"`
+	RetentionPolicy  string `json:"retention_policy"`
 }
 
 func firstOrNone(value string) string {
@@ -399,4 +443,226 @@ func firstOrNone(value string) string {
 		return "none"
 	}
 	return value
+}
+
+type configSourceView struct {
+	Kind  string `json:"kind"`
+	Path  string `json:"path"`
+	Error string `json:"error"`
+}
+
+type currentRunView struct {
+	Present       bool     `json:"present"`
+	StatusPath    string   `json:"status_path"`
+	RunState      string   `json:"run_state"`
+	TaskState     string   `json:"task_state"`
+	CurrentPhase  string   `json:"current_phase"`
+	PhaseIndex    int      `json:"phase_index"`
+	TotalPhases   int      `json:"total_phases"`
+	ExecutionRoot string   `json:"execution_root"`
+	UpdatedAt     string   `json:"updated_at"`
+	Summary       string   `json:"summary"`
+	Warnings      []string `json:"warnings"`
+}
+
+type routerView struct {
+	Present   bool     `json:"present"`
+	Path      string   `json:"path"`
+	Decision  string   `json:"decision"`
+	NextPhase string   `json:"next_phase"`
+	Reason    string   `json:"reason"`
+	Questions []string `json:"questions"`
+	Source    string   `json:"source"`
+}
+
+type doctorReport struct {
+	Version          int                     `json:"version"`
+	WorkspaceRoot    string                  `json:"workspace_root"`
+	InvocationCWD    string                  `json:"invocation_cwd"`
+	ExecutionRoot    string                  `json:"execution_root"`
+	ConfigSource     configSourceView        `json:"config_source"`
+	ConfigSamplePath string                  `json:"config_sample_path"`
+	GitRepo          bool                    `json:"git_repo"`
+	Flow             []string                `json:"flow"`
+	ProviderHealth   []provider.Status       `json:"provider_health"`
+	CurrentRun       currentRunView          `json:"current_run"`
+	Worktree         phaseWorktreeInfo       `json:"worktree"`
+	Backup           layout.BackupState      `json:"backup"`
+	Acceptance       config.AcceptanceConfig `json:"acceptance"`
+}
+
+type statusReport struct {
+	Version       int                `json:"version"`
+	WorkspaceRoot string             `json:"workspace_root"`
+	InvocationCWD string             `json:"invocation_cwd"`
+	ExecutionRoot string             `json:"execution_root"`
+	ConfigSource  configSourceView   `json:"config_source"`
+	Flow          []string           `json:"flow"`
+	CurrentRun    currentRunView     `json:"current_run"`
+	Worktree      phaseWorktreeInfo  `json:"worktree"`
+	Backup        layout.BackupState `json:"backup"`
+}
+
+type routerReport struct {
+	Version int        `json:"version"`
+	Path    string     `json:"path"`
+	Router  routerView `json:"router"`
+}
+
+func (a App) doctorReport(ctx context.Context, ws workspace.Info, cfg config.Config, source config.Source, cfgErr error, phases []config.PhaseConfig, status *phase.Status, wt *phaseWorktreeInfo, l layout.Layout) doctorReport {
+	return doctorReport{
+		Version:          1,
+		WorkspaceRoot:    ws.Root,
+		InvocationCWD:    ws.InvocationCWD,
+		ExecutionRoot:    executionRootFrom(status, wt, ws),
+		ConfigSource:     configSourceView{Kind: source.Kind, Path: source.Path, Error: errString(cfgErr)},
+		ConfigSamplePath: config.SamplePath(ws.Root),
+		GitRepo:          ws.IsGitRepo,
+		Flow:             phaseNames(phases),
+		ProviderHealth:   a.providerStatuses(ctx, cfg, phases),
+		CurrentRun:       newCurrentRunView(l.StatusPath, status),
+		Worktree:         worktreeView(wt, ws, cfg),
+		Backup:           l.DescribeBackup(),
+		Acceptance:       cfg.Acceptance,
+	}
+}
+
+func (a App) statusReport(ctx context.Context, ws workspace.Info, cfg config.Config, source config.Source, cfgErr error, l layout.Layout, status *phase.Status, wt *phaseWorktreeInfo) statusReport {
+	if cfgErr != nil {
+		cfg = config.Default(ws.Root)
+	}
+	return statusReport{
+		Version:       1,
+		WorkspaceRoot: ws.Root,
+		InvocationCWD: ws.InvocationCWD,
+		ExecutionRoot: executionRootFrom(status, wt, ws),
+		ConfigSource:  configSourceView{Kind: source.Kind, Path: source.Path, Error: errString(cfgErr)},
+		Flow:          phaseNames(config.ResolvePhases(cfg)),
+		CurrentRun:    newCurrentRunView(l.StatusPath, status),
+		Worktree:      worktreeView(wt, ws, cfg),
+		Backup:        l.DescribeBackup(),
+	}
+}
+
+func (a App) providerStatuses(ctx context.Context, cfg config.Config, phases []config.PhaseConfig) []provider.Status {
+	names := append([]string{cfg.DefaultProvider}, additionalProviders(cfg, phases)...)
+	statuses := make([]provider.Status, 0, len(names))
+	for _, name := range names {
+		err := a.Broker.Check(ctx, name)
+		status := provider.StatusFromError(err)
+		status.Provider = name
+		statuses = append(statuses, status)
+	}
+	return statuses
+}
+
+func sourceLabel(kind string) string {
+	switch kind {
+	case "workspace_config":
+		return "workspace config"
+	case "sample":
+		return "sample"
+	case "":
+		return "default"
+	default:
+		return kind
+	}
+}
+
+func executionRootFrom(status *phase.Status, wt *phaseWorktreeInfo, ws workspace.Info) string {
+	if status != nil && strings.TrimSpace(status.ExecutionRoot) != "" {
+		return status.ExecutionRoot
+	}
+	if wt != nil && strings.TrimSpace(wt.ExecutionRoot) != "" {
+		return wt.ExecutionRoot
+	}
+	return ws.Root
+}
+
+func worktreeView(wt *phaseWorktreeInfo, ws workspace.Info, cfg config.Config) phaseWorktreeInfo {
+	if wt != nil {
+		return *wt
+	}
+	info := phaseWorktreeInfo{Mode: "in_place", ExecutionRoot: ws.Root}
+	if ws.IsGitRepo && cfg.Worktree.Enabled {
+		info.Mode = "auto"
+		info.RetentionPolicy = "managed worktree will be created when a run starts unless preparation falls back, then retained until the next run starts"
+	} else {
+		info.RetentionPolicy = "run in place; no managed worktree exists, so there is nothing to retain or clean up on the next run"
+	}
+	return info
+}
+
+func worktreeSummary(info phaseWorktreeInfo) string {
+	switch {
+	case strings.TrimSpace(info.ManagedRoot) != "":
+		return fmt.Sprintf("%s execution_root=%s managed_root=%s cleanup_on_next_run=%t", firstOrNone(info.Mode), firstOrNone(info.ExecutionRoot), info.ManagedRoot, info.CleanupOnNextRun)
+	case strings.TrimSpace(info.FallbackReason) != "":
+		return fmt.Sprintf("%s execution_root=%s fallback=%s", firstOrNone(info.Mode), firstOrNone(info.ExecutionRoot), info.FallbackReason)
+	default:
+		return fmt.Sprintf("%s execution_root=%s", firstOrNone(info.Mode), firstOrNone(info.ExecutionRoot))
+	}
+}
+
+func newCurrentRunView(path string, status *phase.Status) currentRunView {
+	view := currentRunView{Present: status != nil, StatusPath: path, Warnings: []string{}}
+	if status == nil {
+		return view
+	}
+	view.RunState = status.RunState
+	view.TaskState = status.TaskState
+	view.CurrentPhase = status.CurrentPhase
+	view.PhaseIndex = status.PhaseIndex
+	view.TotalPhases = status.TotalPhases
+	view.ExecutionRoot = status.ExecutionRoot
+	view.UpdatedAt = status.UpdatedAt
+	view.Summary = status.Summary
+	view.Warnings = append(view.Warnings, status.Warnings...)
+	return view
+}
+
+func newRouterView(path string, decision *router.Decision) routerView {
+	view := routerView{Present: decision != nil, Path: path, Questions: []string{}}
+	if decision == nil {
+		return view
+	}
+	view.Decision = decision.Decision
+	view.NextPhase = decision.NextPhase
+	view.Reason = decision.Reason
+	view.Questions = append(view.Questions, decision.Questions...)
+	view.Source = decision.Source
+	return view
+}
+
+func errString(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+func readRouterDecision(path string) (*router.Decision, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var decision router.Decision
+	if err := json.Unmarshal(data, &decision); err != nil {
+		return nil, err
+	}
+	return &decision, nil
+}
+
+func writeJSON(stdout, stderr io.Writer, value any) int {
+	data, err := json.MarshalIndent(value, "", "  ")
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	data = append(data, '\n')
+	_, _ = stdout.Write(data)
+	return 0
 }

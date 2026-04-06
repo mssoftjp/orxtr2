@@ -68,6 +68,9 @@ func TestRuntimeRunWritesCurrentLayout(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte("module example.com/test\n\ngo 1.26.0\n"), 0o644); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
+	if err := os.WriteFile(filepath.Join(root, "main.go"), []byte("package main\nfunc main() {}\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
 	if err := os.WriteFile(filepath.Join(root, "main_test.go"), []byte("package main\nimport \"testing\"\nfunc TestOK(t *testing.T){}\n"), 0o644); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
@@ -108,6 +111,7 @@ func TestRuntimeRunWritesCurrentLayout(t *testing.T) {
 func TestRuntimeRunWritesLivePhaseStatusBeforePhaseCompletes(t *testing.T) {
 	root := t.TempDir()
 	cfg := config.Default(root)
+	cfg.Phases = cfg.Phases[:1]
 	broker := &blockingPhaseBroker{phaseStarted: make(chan struct{}), releasePhase: make(chan struct{})}
 	rt := Runtime{Broker: broker}
 	errCh := make(chan error, 1)
@@ -175,8 +179,8 @@ func TestRuntimeRunUsesInvocationSubdirForCompilerRouterAndPhase(t *testing.T) {
 			t.Fatalf("workspace root = %q, want %q", got, want)
 		}
 	}
-	if broker.compilerCalls == 0 || broker.routerCalls == 0 || broker.phaseCalls == 0 {
-		t.Fatalf("expected compiler/router/phase calls, got compiler=%d router=%d phase=%d", broker.compilerCalls, broker.routerCalls, broker.phaseCalls)
+	if broker.compilerCalls == 0 || broker.phaseCalls == 0 {
+		t.Fatalf("expected compiler and phase calls, got compiler=%d router=%d phase=%d", broker.compilerCalls, broker.routerCalls, broker.phaseCalls)
 	}
 }
 
@@ -312,6 +316,7 @@ func TestRuntimeRunPersistsFailureStateAfterPromote(t *testing.T) {
 func TestRuntimeRunFiltersInspectWarningsFromFinalOutput(t *testing.T) {
 	root := t.TempDir()
 	writeFile(t, filepath.Join(root, "go.mod"), "module example.com/test\n\ngo 1.26.0\n")
+	writeFile(t, filepath.Join(root, "main.go"), "package main\nfunc main() {}\n")
 	writeFile(t, filepath.Join(root, "main_test.go"), "package main\nimport \"testing\"\nfunc TestOK(t *testing.T){}\n")
 	rt := Runtime{Broker: &warningBroker{}}
 	result, err := rt.Run(context.Background(), RunOptions{
@@ -334,6 +339,54 @@ func TestRuntimeRunFiltersInspectWarningsFromFinalOutput(t *testing.T) {
 	}
 }
 
+func TestRuntimeRunRetriesFromImplementAfterAcceptanceFailure(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "go.mod"), "module example.com/test\n\ngo 1.26.0\n")
+	writeFile(t, filepath.Join(root, "main.go"), "package main\nfunc main() {}\n")
+	broker := &acceptanceRetryBroker{}
+	cfg := config.Default(root)
+	cfg.Acceptance.Commands = []string{"test -f fixed.txt"}
+	rt := Runtime{Broker: broker}
+	result, err := rt.Run(context.Background(), RunOptions{
+		Request:       "## Goal\nImplement\n\n## Tasks\n- fix acceptance\n\n## Done When\n- acceptance passes\n",
+		RequestSource: "inline",
+		Config:        cfg,
+		Workspace: workspace.Info{
+			Root:          root,
+			InvocationCWD: root,
+		},
+		Layout:       layout.New(root),
+		ProviderHint: "codex",
+		WorktreeMode: "off",
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if result.TaskState != "done" {
+		t.Fatalf("task state = %q", result.TaskState)
+	}
+	if broker.implementCalls != 2 {
+		t.Fatalf("implement calls = %d, want 2", broker.implementCalls)
+	}
+	if broker.routerCalls == 0 {
+		t.Fatal("expected router call after acceptance failure")
+	}
+	data, err := os.ReadFile(filepath.Join(root, ".orxtr2", "current", "router", "04.json"))
+	if err != nil {
+		t.Fatalf("ReadFile(router): %v", err)
+	}
+	var decision struct {
+		NextPhase string `json:"next_phase"`
+		Source    string `json:"source"`
+	}
+	if err := json.Unmarshal(data, &decision); err != nil {
+		t.Fatalf("Unmarshal(router): %v", err)
+	}
+	if decision.NextPhase != "implement" || decision.Source != "fallback" {
+		t.Fatalf("router decision = %+v", decision)
+	}
+}
+
 func TestRunAcceptanceUsesExecutionRoot(t *testing.T) {
 	root := t.TempDir()
 	subdir := filepath.Join(root, "pkg", "feature")
@@ -348,11 +401,53 @@ func TestRunAcceptanceUsesExecutionRoot(t *testing.T) {
 	if err != nil {
 		t.Fatalf("runAcceptance: %v", err)
 	}
-	if !strings.Contains(result.SummaryMD, subdir) {
-		t.Fatalf("summary = %q, want to contain %q", result.SummaryMD, subdir)
+	if !strings.Contains(result.SummaryMD, "Acceptance passed in "+subdir) {
+		t.Fatalf("summary = %q", result.SummaryMD)
 	}
 	if len(artifactPaths) != 1 || filepath.Base(artifactPaths[0]) != "acceptance.md" {
 		t.Fatalf("artifact paths = %#v", artifactPaths)
+	}
+	body, err := os.ReadFile(artifactPaths[0])
+	if err != nil {
+		t.Fatalf("ReadFile(artifact): %v", err)
+	}
+	artifact := string(body)
+	for _, want := range []string{
+		"# Acceptance",
+		"## Summary",
+		"## Verification Results",
+		"execution_root: `" + subdir + "`",
+		"`pwd`",
+		"status: `pass`",
+	} {
+		if !strings.Contains(artifact, want) {
+			t.Fatalf("artifact missing %q:\n%s", want, artifact)
+		}
+	}
+}
+
+func TestRunAcceptanceExplainsFailures(t *testing.T) {
+	root := t.TempDir()
+	phaseDir := filepath.Join(root, "phase")
+	if err := os.MkdirAll(phaseDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	result, artifactPaths, err := runAcceptance(context.Background(), root, phaseDir, "acceptance.md", []string{"echo ok", "printf 'broken\\n'; exit 2"})
+	if err != nil {
+		t.Fatalf("runAcceptance: %v", err)
+	}
+	if result.TaskState != "retryable_error" || !strings.Contains(result.SummaryMD, "Acceptance failed") {
+		t.Fatalf("result = %+v", result)
+	}
+	body, err := os.ReadFile(artifactPaths[0])
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	artifact := string(body)
+	for _, want := range []string{"status: `fail`", "exit_code: `2`", "broken", "Residual Constraints"} {
+		if !strings.Contains(artifact, want) {
+			t.Fatalf("artifact missing %q:\n%s", want, artifact)
+		}
 	}
 }
 
@@ -421,6 +516,7 @@ func initGitRepo(t *testing.T) string {
 	t.Helper()
 	root := t.TempDir()
 	writeFile(t, filepath.Join(root, "go.mod"), "module example.com/test\n\ngo 1.26.0\n")
+	writeFile(t, filepath.Join(root, "main.go"), "package main\nfunc main() {}\n")
 	writeFile(t, filepath.Join(root, "main_test.go"), "package main\nimport \"testing\"\nfunc TestOK(t *testing.T){}\n")
 	runGit(t, root, "init")
 	runGit(t, root, "config", "user.email", "test@example.com")
@@ -532,5 +628,36 @@ func (w *warningBroker) Run(_ context.Context, call model.Call) (json.RawMessage
 		return json.RawMessage(`{"task_state":"done","summary_md":"review","next_action":"acceptance","questions":[],"warnings":["review warning"],"artifacts":{"review.md":"# review\n"}}`), nil
 	default:
 		return nil, errors.New("unexpected phase call")
+	}
+}
+
+type acceptanceRetryBroker struct {
+	implementCalls int
+	routerCalls    int
+}
+
+func (a *acceptanceRetryBroker) Check(context.Context, string) error { return nil }
+
+func (a *acceptanceRetryBroker) Run(_ context.Context, call model.Call) (json.RawMessage, error) {
+	if strings.Contains(call.SchemaJSON, `"decision"`) {
+		a.routerCalls++
+		return nil, errors.New("router unavailable")
+	}
+	if strings.Contains(call.SchemaJSON, `"done_when"`) {
+		return json.RawMessage(`{"goal":"goal","tasks":["task"],"done_when":["done"],"notes":[]}`), nil
+	}
+	switch call.Mode {
+	case "inspect":
+		return json.RawMessage(`{"task_state":"done","summary_md":"phase done","next_action":"next","questions":[],"warnings":[],"artifacts":{"phase.md":"# phase\n"}}`), nil
+	case "mutate":
+		a.implementCalls++
+		if a.implementCalls == 2 {
+			if err := os.WriteFile(filepath.Join(call.WorkspaceRoot, "fixed.txt"), []byte("ok\n"), 0o644); err != nil {
+				return nil, err
+			}
+		}
+		return json.RawMessage(`{"task_state":"done","summary_md":"implement done","next_action":"review","questions":[],"warnings":[],"artifacts":{"implement.md":"# implement\n"}}`), nil
+	default:
+		return nil, errors.New("unexpected mode")
 	}
 }

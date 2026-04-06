@@ -85,6 +85,50 @@ func TestE2ECodexMiniFlow(t *testing.T) {
 	if status.TaskState != "done" {
 		t.Fatalf("status task_state = %q\nstdout=%s\nstderr=%s", status.TaskState, stdout.String(), stderr.String())
 	}
+	acceptancePath := filepath.Join(root, ".orxtr2", "current", "phases", "04-acceptance", "acceptance.md")
+	acceptanceBody, err := os.ReadFile(acceptancePath)
+	if err != nil {
+		t.Fatalf("missing acceptance artifact: %v", err)
+	}
+	for _, want := range []string{"# Acceptance", "## Summary", "## Verification Results", "IMPLEMENTED_BY_ORXTR2.txt"} {
+		if !strings.Contains(string(acceptanceBody), want) {
+			t.Fatalf("acceptance artifact missing %q:\n%s", want, string(acceptanceBody))
+		}
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if exit := Run(context.Background(), []string{"show", "status", "--json"}, &stdout, &stderr); exit != 0 {
+		t.Fatalf("show status exit = %d stdout=%s stderr=%s", exit, stdout.String(), stderr.String())
+	}
+	var statusReport struct {
+		CurrentRun struct {
+			Present   bool   `json:"present"`
+			TaskState string `json:"task_state"`
+		} `json:"current_run"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &statusReport); err != nil {
+		t.Fatalf("Unmarshal(show status): %v\n%s", err, stdout.String())
+	}
+	if !statusReport.CurrentRun.Present || statusReport.CurrentRun.TaskState != "done" {
+		t.Fatalf("show status json missing done current run:\n%s", stdout.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if exit := Run(context.Background(), []string{"show", "router", "--json"}, &stdout, &stderr); exit != 0 {
+		t.Fatalf("show router exit = %d stdout=%s stderr=%s", exit, stdout.String(), stderr.String())
+	}
+	var routerReport struct {
+		Router struct {
+			Present  bool   `json:"present"`
+			Decision string `json:"decision"`
+		} `json:"router"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &routerReport); err != nil {
+		t.Fatalf("Unmarshal(show router): %v\n%s", err, stdout.String())
+	}
+	if !routerReport.Router.Present || routerReport.Router.Decision != "done" {
+		t.Fatalf("show router json missing done decision:\n%s", stdout.String())
+	}
 	if _, err := os.Stat(filepath.Join(root, "IMPLEMENTED_BY_ORXTR2.txt")); err != nil {
 		t.Fatalf("expected file change: %v", err)
 	}

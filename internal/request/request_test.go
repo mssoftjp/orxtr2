@@ -63,3 +63,67 @@ func TestBuildParsesHardConstraints(t *testing.T) {
 		t.Fatalf("required constraints = %#v", detail.Constraints.Required)
 	}
 }
+
+func TestBuildParsesPlainTextLabelsAndParagraphLists(t *testing.T) {
+	raw := "Mission: Improve the CLI output.\n\nTasks:\n1. Refine doctor output\n2. Add show status JSON\n\nDone when: doctor is clearer\nshow status has machine-readable output\n\nConstraints:\nkeep the runtime simple\n\nForbidden actions:\n- add resume support\n\nAllowed assumptions: codex remains the only provider\n"
+	detail, used, err := Build(context.Background(), raw, "inline", workspace.Info{Root: "/repo"}, config.Default("/repo").Phases, nil, "codex", nil)
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	if used {
+		t.Fatal("compiler should not be used")
+	}
+	if detail.Goal != "Improve the CLI output." {
+		t.Fatalf("goal = %q", detail.Goal)
+	}
+	if len(detail.Tasks) != 2 || detail.Tasks[0] != "Refine doctor output" || detail.Tasks[1] != "Add show status JSON" {
+		t.Fatalf("tasks = %#v", detail.Tasks)
+	}
+	if len(detail.DoneWhen) != 2 {
+		t.Fatalf("done_when = %#v", detail.DoneWhen)
+	}
+	if len(detail.Constraints.Required) != 1 || detail.Constraints.Required[0] != "keep the runtime simple" {
+		t.Fatalf("required constraints = %#v", detail.Constraints.Required)
+	}
+	if len(detail.Constraints.Forbidden) != 1 || detail.Constraints.Forbidden[0] != "add resume support" {
+		t.Fatalf("forbidden constraints = %#v", detail.Constraints.Forbidden)
+	}
+	if len(detail.Assumptions.Allowed) != 1 || detail.Assumptions.Allowed[0] != "codex remains the only provider" {
+		t.Fatalf("assumptions = %#v", detail.Assumptions.Allowed)
+	}
+}
+
+func TestBuildSplitsParagraphConstraintsAndDoneWhenSentences(t *testing.T) {
+	raw := "Goal: Tighten the request parser.\n\nTasks: keep parsing stable.\n\nDone when: plain text requests are normalized. inline labels are accepted; tests stay green.\n\nConstraints:\nKeep the runtime simple. Preserve the existing JSON contract.\n\nForbidden actions:\nDo not add resume support. Do not expand provider abstraction.\n"
+	detail, used, err := Build(context.Background(), raw, "inline", workspace.Info{Root: "/repo"}, config.Default("/repo").Phases, nil, "codex", nil)
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	if used {
+		t.Fatal("compiler should not be used")
+	}
+	if len(detail.DoneWhen) != 3 {
+		t.Fatalf("done_when = %#v", detail.DoneWhen)
+	}
+	if len(detail.Constraints.Required) != 2 || detail.Constraints.Required[1] != "Preserve the existing JSON contract" {
+		t.Fatalf("required constraints = %#v", detail.Constraints.Required)
+	}
+	if len(detail.Constraints.Forbidden) != 2 {
+		t.Fatalf("forbidden constraints = %#v", detail.Constraints.Forbidden)
+	}
+}
+
+func TestBuildFallsBackToCompilerForAmbiguousDoneWhen(t *testing.T) {
+	raw := "Goal: Tighten the request parser.\n\nTasks:\n- add tests\n\nDone when: looks good\n"
+	fc := &fakeCompiler{}
+	detail, used, err := Build(context.Background(), raw, "inline", workspace.Info{Root: "/repo"}, config.Default("/repo").Phases, nil, "codex", fc)
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	if !used || !fc.called {
+		t.Fatal("compiler should be used for ambiguous done_when")
+	}
+	if len(detail.DoneWhen) != 1 || detail.DoneWhen[0] != "done" {
+		t.Fatalf("done_when = %#v", detail.DoneWhen)
+	}
+}

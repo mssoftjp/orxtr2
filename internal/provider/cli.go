@@ -24,6 +24,7 @@ const (
 	DiagnosticAuth             DiagnosticKind = "auth"
 	DiagnosticCapability       DiagnosticKind = "capability"
 	DiagnosticInvocation       DiagnosticKind = "cli_invocation"
+	DiagnosticRepoCheck        DiagnosticKind = "repo_check"
 	DiagnosticStructuredOutput DiagnosticKind = "structured_output"
 )
 
@@ -32,6 +33,14 @@ type DiagnosticError struct {
 	Kind     DiagnosticKind
 	Summary  string
 	Detail   string
+}
+
+type Status struct {
+	Provider string `json:"provider"`
+	OK       bool   `json:"ok"`
+	Kind     string `json:"kind"`
+	Summary  string `json:"summary"`
+	Detail   string `json:"detail"`
 }
 
 func (e *DiagnosticError) Error() string {
@@ -47,12 +56,49 @@ func (e *DiagnosticError) Error() string {
 func Describe(err error) string {
 	var diag *DiagnosticError
 	if errors.As(err, &diag) {
-		if strings.TrimSpace(diag.Detail) == "" {
-			return fmt.Sprintf("%s", diag.Kind)
-		}
-		return fmt.Sprintf("%s: %s", diag.Kind, diag.Detail)
+		return HumanStatus(StatusFromError(diag))
 	}
 	return err.Error()
+}
+
+func StatusFromError(err error) Status {
+	status := Status{OK: err == nil}
+	if err == nil {
+		status.Summary = "ready"
+		return status
+	}
+	var diag *DiagnosticError
+	if errors.As(err, &diag) {
+		status.Provider = diag.Provider
+		status.Kind = string(diag.Kind)
+		status.Summary = diag.Summary
+		status.Detail = diag.Detail
+		return status
+	}
+	status.Kind = string(DiagnosticInvocation)
+	status.Summary = "provider check failed"
+	status.Detail = err.Error()
+	return status
+}
+
+func HumanStatus(status Status) string {
+	if status.OK {
+		return "ready"
+	}
+	switch status.Kind {
+	case string(DiagnosticMissingBinary):
+		return fmt.Sprintf("missing CLI binary (%s)", status.Detail)
+	case string(DiagnosticAuth):
+		return firstNonEmpty("authentication required; run `codex login`: "+status.Detail, status.Summary)
+	case string(DiagnosticCapability):
+		return firstNonEmpty("CLI lacks the required flags; upgrade the codex CLI: "+status.Detail, status.Summary)
+	case string(DiagnosticRepoCheck):
+		return firstNonEmpty("repository check failed; run inside a git repo or allow repo-check bypass where appropriate: "+status.Detail, status.Summary)
+	case string(DiagnosticStructuredOutput):
+		return firstNonEmpty("structured output failed; confirm the codex CLI supports --output-schema/--output-last-message: "+status.Detail, status.Summary)
+	default:
+		return firstNonEmpty(status.Summary+": "+status.Detail, status.Detail, status.Summary, "provider check failed")
+	}
 }
 
 func (CLIBroker) Check(ctx context.Context, provider string) error {
@@ -72,12 +118,13 @@ func (CLIBroker) Check(ctx context.Context, provider string) error {
 	}
 	defer os.RemoveAll(tempRoot)
 	raw, err := (CLIBroker{}).Run(checkCtx, model.Call{
-		Provider:      provider,
-		Mode:          "inspect",
-		Prompt:        `Return {"ok":true}.`,
-		WorkspaceRoot: tempRoot,
-		OutputDir:     tempRoot,
-		SchemaJSON:    `{"type":"object","additionalProperties":false,"properties":{"ok":{"type":"boolean"}},"required":["ok"]}`,
+		Provider:        provider,
+		Mode:            "inspect",
+		Prompt:          `Return {"ok":true}.`,
+		WorkspaceRoot:   tempRoot,
+		AllowOutsideGit: true,
+		OutputDir:       tempRoot,
+		SchemaJSON:      `{"type":"object","additionalProperties":false,"properties":{"ok":{"type":"boolean"}},"required":["ok"]}`,
 	})
 	if err != nil {
 		return err
@@ -236,6 +283,8 @@ func classifyCLIError(provider string, runErr error, stderr string) error {
 		return &DiagnosticError{Provider: provider, Kind: DiagnosticInvocation, Summary: "provider command timed out", Detail: detail}
 	case strings.Contains(lower, "auth"), strings.Contains(lower, "login"), strings.Contains(lower, "unauthorized"), strings.Contains(lower, "permission denied"), strings.Contains(lower, "api key"):
 		return &DiagnosticError{Provider: provider, Kind: DiagnosticAuth, Summary: "provider authentication failed", Detail: detail}
+	case strings.Contains(lower, "git repository"), strings.Contains(lower, "not a git repository"), strings.Contains(lower, "repo check"), strings.Contains(lower, "repository check"):
+		return &DiagnosticError{Provider: provider, Kind: DiagnosticRepoCheck, Summary: "provider repository check failed", Detail: detail}
 	case strings.Contains(lower, "unknown option"), strings.Contains(lower, "unknown flag"), strings.Contains(lower, "unsupported"), strings.Contains(lower, "not supported"):
 		return &DiagnosticError{Provider: provider, Kind: DiagnosticCapability, Summary: "provider CLI does not support the required flags", Detail: detail}
 	default:
@@ -244,4 +293,13 @@ func classifyCLIError(provider string, runErr error, stderr string) error {
 		}
 		return &DiagnosticError{Provider: provider, Kind: DiagnosticInvocation, Summary: "provider command failed", Detail: detail}
 	}
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, value := range values {
+		if strings.TrimSpace(value) != "" {
+			return value
+		}
+	}
+	return ""
 }

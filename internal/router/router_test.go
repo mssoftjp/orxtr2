@@ -37,8 +37,24 @@ func TestValidateAndFallback(t *testing.T) {
 	if fallback.Decision != "continue" || fallback.NextPhase != "implement" {
 		t.Fatalf("acceptance fallback = %+v", fallback)
 	}
-	fallback = Fallback("acceptance", "retryable_error", phases, map[string]int{"implement": phases[1].MaxRuns}, true)
-	if fallback.Decision != "blocked" {
+	if fallback.Source != "fallback" || fallback.Reason == "" {
+		t.Fatalf("acceptance fallback reason/source = %+v", fallback)
+	}
+}
+
+func TestDeterministicAndAcceptanceRetryFallback(t *testing.T) {
+	phases := config.Default("/repo").Phases
+	runs := map[string]int{}
+	decision, ok := Deterministic("review", "done", phases, runs)
+	if !ok || decision.Decision != "continue" || decision.NextPhase != "acceptance" {
+		t.Fatalf("deterministic decision = %+v ok=%v", decision, ok)
+	}
+	fallback := Fallback("acceptance", "unknown", phases, map[string]int{"implement": 0}, true)
+	if fallback.Decision != "continue" || fallback.NextPhase != "implement" {
+		t.Fatalf("acceptance fallback = %+v", fallback)
+	}
+	fallback = Fallback("acceptance", "unknown", phases, map[string]int{"implement": phases[1].MaxRuns}, true)
+	if fallback.Decision != "blocked" || fallback.Reason == "" {
 		t.Fatalf("acceptance exhausted fallback = %+v", fallback)
 	}
 }

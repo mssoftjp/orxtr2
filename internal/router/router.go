@@ -16,6 +16,7 @@ type Decision struct {
 	NextPhase string   `json:"next_phase"`
 	Reason    string   `json:"reason"`
 	Questions []string `json:"questions"`
+	Source    string   `json:"source,omitempty"`
 }
 
 type Input struct {
@@ -87,22 +88,36 @@ func Fallback(lastPhase string, lastTaskState string, phases []config.PhaseConfi
 	switch {
 	case lastPhase == "acceptance" && acceptanceFailed:
 		if next, ok := nextRunnablePhase(phases, runs, "implement"); ok {
-			return Decision{Decision: "continue", NextPhase: next, Reason: "acceptance retry fallback"}
+			return Decision{Decision: "continue", NextPhase: next, Reason: "acceptance failed; rerun implement so the fix can be revised before review and acceptance", Source: "fallback"}
 		}
-		return Decision{Decision: "blocked", Reason: "acceptance failed and no implement budget remains"}
-	case lastTaskState == "needs_input":
-		return Decision{Decision: "needs_input", Reason: "phase requested user input"}
-	case lastTaskState == "blocked":
-		return Decision{Decision: "blocked", Reason: "phase blocked"}
-	case lastTaskState == "retryable_error":
-		return Decision{Decision: "retryable_error", Reason: "phase reported retryable error"}
-	case lastPhase == "acceptance" && lastTaskState == "done":
-		return Decision{Decision: "done", Reason: "acceptance succeeded"}
+		return Decision{Decision: "blocked", Reason: "acceptance failed and the implement retry budget is exhausted", Source: "fallback"}
+	}
+	if decision, ok := Deterministic(lastPhase, lastTaskState, phases, runs); ok {
+		decision.Source = "deterministic"
+		return decision
+	}
+	return Decision{Decision: "blocked", Reason: "router fallback could not determine the next phase", Source: "fallback"}
+}
+
+func Deterministic(lastPhase string, lastTaskState string, phases []config.PhaseConfig, runs map[string]int) (Decision, bool) {
+	switch lastTaskState {
+	case "needs_input":
+		return Decision{Decision: "needs_input", Reason: "the latest phase explicitly requested user input"}, true
+	case "blocked":
+		return Decision{Decision: "blocked", Reason: "the latest phase blocked further progress"}, true
+	case "retryable_error":
+		return Decision{Decision: "retryable_error", Reason: "the latest phase reported a retryable error"}, true
+	}
+	if lastTaskState != "done" {
+		return Decision{}, false
+	}
+	if lastPhase == "acceptance" {
+		return Decision{Decision: "done", Reason: "acceptance succeeded; finish the run"}, true
 	}
 	if next, ok := nextPhaseInCatalog(lastPhase, phases, runs); ok {
-		return Decision{Decision: "continue", NextPhase: next, Reason: "deterministic fallback"}
+		return Decision{Decision: "continue", NextPhase: next, Reason: "continue with the next phase in the standard plan-implement-review-acceptance flow"}, true
 	}
-	return Decision{Decision: "blocked", Reason: "router fallback could not determine the next phase"}
+	return Decision{}, false
 }
 
 func nextPhaseInCatalog(lastPhase string, phases []config.PhaseConfig, runs map[string]int) (string, bool) {
@@ -130,9 +145,22 @@ func nextRunnablePhase(phases []config.PhaseConfig, runs map[string]int, name st
 
 func buildPrompt(input Input) string {
 	return strings.TrimSpace(fmt.Sprintf(
-		"Decide the next phase.\n\nDetail:\n%s\n\nStatus:\n%s\n\nHandoff:\n%s\n\nLatest result:\n%s\n\nArtifacts:\n%s\n\nGit summary:\n%s\n\nCatalog: %s",
-		input.DetailJSON, input.StatusJSON, input.Handoff, input.LatestResult, strings.Join(input.ArtifactPaths, ", "), input.GitSummary, catalogNames(input.PhaseCatalog),
+		"Decide the next phase only when the normal policy is insufficient.\n"+
+			"Prefer a single readable pass: plan -> implement -> review -> acceptance.\n"+
+			"Terminal states from a phase should usually stay terminal unless acceptance failed and rerunning implement is the clearest recovery path.\n"+
+			"Use continue only when another phase should run now. Preserve user questions when the phase needs input.\n\n"+
+			"Last phase: %s\nLast task_state: %s\nAcceptance failed: %t\nRun budget: %s\n\n"+
+			"Detail JSON:\n%s\n\nStatus JSON:\n%s\n\nHandoff:\n%s\n\nLatest result JSON:\n%s\n\nArtifacts:\n%s\n\nGit summary:\n%s\n\nCatalog: %s",
+		input.LastPhase, input.LastTaskState, input.AcceptanceFailed, budgetSummary(input.PhaseCatalog), input.DetailJSON, input.StatusJSON, input.Handoff, input.LatestResult, strings.Join(input.ArtifactPaths, ", "), input.GitSummary, catalogNames(input.PhaseCatalog),
 	))
+}
+
+func budgetSummary(phases []config.PhaseConfig) string {
+	parts := make([]string, 0, len(phases))
+	for _, phase := range phases {
+		parts = append(parts, fmt.Sprintf("%s x%d", phase.Name, phase.MaxRuns))
+	}
+	return strings.Join(parts, ", ")
 }
 
 func catalogNames(phases []config.PhaseConfig) string {

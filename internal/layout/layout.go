@@ -7,6 +7,12 @@ import (
 	"path/filepath"
 )
 
+type BackupState struct {
+	Exists  bool   `json:"exists"`
+	Path    string `json:"path"`
+	Summary string `json:"summary"`
+}
+
 type Layout struct {
 	StoreRoot        string
 	CurrentRoot      string
@@ -61,6 +67,22 @@ func (l Layout) Next() Layout {
 
 func (l Layout) Backup() Layout {
 	return newLayout(l.StoreRoot, "current.bak")
+}
+
+func (l Layout) DescribeBackup() BackupState {
+	backup := l.Backup()
+	if _, err := os.Stat(backup.CurrentRoot); err == nil {
+		return BackupState{
+			Exists:  true,
+			Path:    backup.CurrentRoot,
+			Summary: "previous promoted run snapshot; current.next stages the next run and replaces this backup on the next successful promotion",
+		}
+	}
+	return BackupState{
+		Exists:  false,
+		Path:    backup.CurrentRoot,
+		Summary: "no backup snapshot present",
+	}
 }
 
 func (l Layout) ResetCurrent() error {

@@ -29,6 +29,7 @@ type Info struct {
 	ManagedRoot      string `json:"managed_root"`
 	CleanupOnNextRun bool   `json:"cleanup_on_next_run"`
 	FallbackReason   string `json:"fallback_reason"`
+	RetentionPolicy  string `json:"retention_policy"`
 }
 
 func Read(path string) (Info, error) {
@@ -58,14 +59,17 @@ func Prepare(ctx context.Context, ws workspace.Info, cfg config.WorktreeConfig, 
 	}
 	if !ws.IsGitRepo {
 		info.FallbackReason = "workspace is not a git repository"
+		info.RetentionPolicy = "run in place; no managed worktree exists, so there is nothing to retain or clean up on the next run"
 		return info, warnings, nil
 	}
 	if mode == "off" || !cfg.Enabled {
 		info.FallbackReason = "worktree disabled"
+		info.RetentionPolicy = "run in place; no managed worktree exists, so there is nothing to retain or clean up on the next run"
 		return info, warnings, nil
 	}
 	if _, err := exec.LookPath("git"); err != nil {
 		info.FallbackReason = "git executable not available"
+		info.RetentionPolicy = "run in place; no managed worktree exists, so there is nothing to retain or clean up on the next run"
 		return info, warnings, nil
 	}
 	managedRoot := cfg.Root
@@ -77,11 +81,13 @@ func Prepare(ctx context.Context, ws workspace.Info, cfg config.WorktreeConfig, 
 	branch := cfg.BranchPrefix + time.Now().UTC().Format("20060102T150405")
 	if err := os.MkdirAll(filepath.Dir(managedRoot), 0o755); err != nil {
 		info.FallbackReason = "cannot create worktree root"
+		info.RetentionPolicy = "run in place because the managed worktree root could not be prepared"
 		warnings = append(warnings, err.Error())
 		return info, warnings, nil
 	}
 	if err := gitRun(ctx, ws.Root, "worktree", "add", "-q", "-b", branch, managedRoot, ws.Head); err != nil {
 		info.FallbackReason = "git worktree add failed"
+		info.RetentionPolicy = "run in place because git worktree add failed"
 		warnings = append(warnings, err.Error())
 		return info, warnings, nil
 	}
@@ -90,6 +96,7 @@ func Prepare(ctx context.Context, ws workspace.Info, cfg config.WorktreeConfig, 
 	info.ManagedRoot = managedRoot
 	info.Branch = branch
 	info.CleanupOnNextRun = true
+	info.RetentionPolicy = "managed worktree is retained for inspection after the run, then removed at the start of the next orxtr2 run before reuse"
 	return info, warnings, nil
 }
 

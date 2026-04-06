@@ -195,6 +195,36 @@ exit 1
 	}
 }
 
+func TestCLIBrokerRunClassifiesRepoCheckFailure(t *testing.T) {
+	binDir := t.TempDir()
+	script := filepath.Join(binDir, "codex")
+	body := `#!/bin/sh
+echo "not a git repository" >&2
+exit 1
+`
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	_, err := (CLIBroker{}).Run(context.Background(), model.Call{
+		Provider:      "codex",
+		Mode:          "inspect",
+		Prompt:        "ignored",
+		WorkspaceRoot: t.TempDir(),
+		OutputDir:     t.TempDir(),
+	})
+	var diag *DiagnosticError
+	if !errors.As(err, &diag) {
+		t.Fatalf("expected diagnostic error, got %v", err)
+	}
+	if diag.Kind != DiagnosticRepoCheck {
+		t.Fatalf("kind = %q", diag.Kind)
+	}
+	if !strings.Contains(HumanStatus(StatusFromError(diag)), "repository check failed") {
+		t.Fatalf("human status = %q", HumanStatus(StatusFromError(diag)))
+	}
+}
+
 func TestCLIBrokerRunClassifiesMissingStructuredOutput(t *testing.T) {
 	binDir := t.TempDir()
 	script := filepath.Join(binDir, "codex")
@@ -221,10 +251,57 @@ exit 0
 	}
 }
 
+func TestCLIBrokerCheckAllowsOutsideGit(t *testing.T) {
+	binDir := t.TempDir()
+	argsLog := filepath.Join(t.TempDir(), "args.log")
+	script := filepath.Join(binDir, "codex")
+	body := `#!/bin/sh
+set -eu
+result_path=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --output-last-message)
+      result_path="$2"
+      shift 2
+      ;;
+    *)
+      printf '%s\n' "$1" >>"` + argsLog + `"
+      shift
+      ;;
+  esac
+done
+printf '{"ok":true}\n' >"$result_path"
+`
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if err := (CLIBroker{}).Check(context.Background(), "codex"); err != nil {
+		t.Fatalf("Check: %v", err)
+	}
+	argsData, err := os.ReadFile(argsLog)
+	if err != nil {
+		t.Fatalf("ReadFile(args): %v", err)
+	}
+	if !containsLine(string(argsData), "--skip-git-repo-check") {
+		t.Fatalf("check args missing --skip-git-repo-check:\n%s", string(argsData))
+	}
+}
+
 func TestDescribeIncludesKindAndDetail(t *testing.T) {
 	got := Describe(&DiagnosticError{Provider: "codex", Kind: DiagnosticAuth, Summary: "provider authentication failed", Detail: "login required"})
-	if !strings.Contains(got, "auth") || !strings.Contains(got, "login required") {
+	if !strings.Contains(got, "authentication required") || !strings.Contains(got, "login required") {
 		t.Fatalf("describe = %q", got)
+	}
+}
+
+func TestStatusFromErrorAndHumanStatus(t *testing.T) {
+	status := StatusFromError(&DiagnosticError{Provider: "codex", Kind: DiagnosticCapability, Summary: "provider CLI does not support the required flags", Detail: "unknown flag: --output-last-message"})
+	if status.OK || status.Kind != string(DiagnosticCapability) {
+		t.Fatalf("status = %+v", status)
+	}
+	if got := HumanStatus(status); !strings.Contains(got, "upgrade the codex CLI") {
+		t.Fatalf("human status = %q", got)
 	}
 }
 

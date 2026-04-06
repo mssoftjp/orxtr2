@@ -3,6 +3,7 @@ package layout
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -62,4 +63,20 @@ func TestPrepareNextAndPromote(t *testing.T) {
 	if string(backupData) != "old" {
 		t.Fatalf("backup status = %q", string(backupData))
 	}
+	backup := l.DescribeBackup()
+	if !backup.Exists || backup.Path == "" {
+		t.Fatalf("backup = %+v", backup)
+	}
+	if backup.Summary == "" || !containsAll(backup.Summary, "current.next", "promotion") {
+		t.Fatalf("backup summary = %q", backup.Summary)
+	}
+}
+
+func containsAll(value string, parts ...string) bool {
+	for _, part := range parts {
+		if !strings.Contains(value, part) {
+			return false
+		}
+	}
+	return true
 }

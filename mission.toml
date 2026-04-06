@@ -1,26 +1,26 @@
-goal = "orxtr2 を codex-first の実働 CLI としてさらに harden し、進行表示、失敗時 state、provider preflight、generated file hygiene、verification、UX の不足をまとめて改善する。"
+goal = "orxtr2 の残存課題をまとめて潰し、acceptance の浅さ、JSON/CLI 契約、request/router の edge case、config/sample 境界、worktree/backup residue、provider diagnostics をさらに仕上げる。"
 
 tasks = [
-  "run 中の status/current 表示が遅れて見える問題を直し、長い phase 実行中でも現在 phase と進捗が追えるようにする",
-  "run 失敗時や初期化失敗時の `.orxtr2/current` 管理を見直し、不要に prior state を消し飛ばさない設計へ寄せる",
-  "codex provider の preflight / capability / auth error surface を改善し、missing binary 以外の壊れ方でも診断しやすくする",
-  "inspect phase 由来の不要 warning を減らし、actionable でない noise を最終出力に流しすぎないようにする",
-  "doctor / show / run の UX をさらに磨き、current run の有無、config path、worktree 実行 root など必要情報を素直に見せる",
-  "generated file hygiene を整え、`.orxtr2/current`, build artifact, smoke residue などが repo に紛れ込みにくい状態にする",
-  "workspace-only config の扱いを再確認し、checked-in example と runtime-generated file の境界を整理する",
-  "acceptance default の Go workspace heuristic を見直し、過度に `./cmd/orxtr2` 固定へ依存しない形に寄せるか、少なくとも明確に制約化する",
-  "lightweight codex smoke path を強化し、単に artifact があるだけでなく final state と実ファイル変化まで確認する",
-  "不足している unit / regression tests を追加し、`go test ./...` と `go build ./cmd/orxtr2` を通す",
+  "acceptance phase と acceptance artifact の品質を上げ、実際に何を確認したのかが分かる内容にする",
+  "doctor/show の human-readable と JSON output の契約を安定化し、minimal payload ではなく一貫した schema に寄せる",
+  "request normalization の edge case をさらに強化し、plain text request・inline labels・段落型 constraints・曖昧な done conditions で崩れにくくする",
+  "router policy と acceptance retry policy の残りを詰め、single-pass readability を保ちつつ例外時の動きも説明可能にする",
+  "config.json と config.sample.json の役割、`.gitignore`、README、doctor の config source 表示を完全に整合させる",
+  "`.orxtr2/current`, `.orxtr2/current.next`, `.orxtr2/current.bak` と managed worktree の retain/cleanup policy をさらに明確にする",
+  "provider diagnostics をさらに整理し、codex auth/capability/structured-output/repo-check failure の説明をより直接的にする",
+  "subdir execution, broken config, acceptance failure retry, backup promotion, warning filtering, JSON output surface の回帰テストを追加する",
+  "lightweight codex smoke path をさらに強化し、final state, router output, acceptance artifact, concrete file change まで確認する",
+  "README を実装に完全同期させ、config/sample 境界、JSON surface、acceptance heuristic、backup/worktree policy、smoke path を簡潔に説明する",
 ]
 
 done_criteria = [
-  "show status が長い phase 実行中でも current phase / step を自然に反映する",
-  "run 失敗時に `.orxtr2/current` が不必要に空になる、または prior state を無条件に消す挙動が緩和されている",
-  "codex provider で missing binary 以外の代表的 failure が今より診断しやすいエラーに変わる",
-  "inspect planning/review 由来の不要 warning が減り、最終出力に actionable でないノイズが残りにくい",
-  "doctor / show の出力がより完成度高く、current run 不在時と run 中の両方でわかりやすい",
-  "generated runtime files と repo-managed files の境界が整理され、少なくとも `.gitignore` と README が整合する",
-  "lightweight codex smoke test が final state / concrete file change まで確認する",
+  "acceptance.md が shallow な要約ではなく、実際の verification 内容と残制約を自然に説明する",
+  "`doctor --json`, `show status --json`, `show router --json` の payload がより安定した schema を持つ",
+  "request normalization の edge case に対するテストが増え、今より崩れにくい",
+  "config/sample/boundary の扱いが README・`.gitignore`・doctor 表示・コードで整合している",
+  "current/current.next/current.bak と managed worktree の policy がコードと表示で説明可能になっている",
+  "provider diagnostics が今より直接的で、次に取るべき行動が分かりやすい",
+  "lightweight codex smoke path が final state / router / acceptance artifact / concrete file change を確認する",
   "`go test ./...` が成功する",
   "`go build ./cmd/orxtr2` が成功する",
 ]
@@ -28,21 +28,21 @@ done_criteria = [
 allowed_assumptions = [
   "参照元として `/Users/hidetoshi/Documents/Projects/orxtr` を read-only で見てよい",
   "今回も codex を唯一の first-class provider として扱ってよい",
-  "lightweight verification では `gpt-5.4-mini` を優先してよい",
+  "lightweight verification は `gpt-5.4-mini` を優先してよい",
 ]
 
 forbidden_actions = [
   "このワークスペース外へ書き込まない",
   "他ディレクトリの既存ファイルを変更しない",
   "履歴管理や resume 機構を追加しない",
-  "未完成な multi-provider 対応を広げない",
-  "軽い改善のために過剰な抽象化や長大な新規 subsystem を追加しない",
+  "未完成な multi-provider abstraction を広げない",
+  "大規模な subsystem を増やしてシンプルさを損なわない",
 ]
 
 escalation_triggers = [
-  "current state を atomic に扱うには `.orxtr2/current` 以外に staging layout が必要で、設計判断が割れる場合",
-  "codex provider の preflight 強化が現状 CLI 制約で大きな実装負担になる場合",
-  "Go workspace acceptance heuristic を一般化するには product scope を超えるほど複雑化する場合",
+  "JSON surface の安定化が CLI の既存契約を大きく壊す場合",
+  "config.sample と config.json の扱いで product policy が割れる場合",
+  "acceptance retry policy をさらに一般化すると phase catalog の複雑化が大きくなる場合",
 ]
 
 auto_response_policy = [
@@ -52,7 +52,7 @@ auto_response_policy = [
   "keep shell output small and never dump large files in full",
 ]
 
-token_budget_total = 22000000
+token_budget_total = 24000000
 on_budget_exhausted = "pause"
 
 [[phases]]
@@ -63,24 +63,24 @@ effort = "high"
 mode = "inspect"
 outputs = ["plan.md"]
 max_auto_continue = 2
-token_budget_total = 3000000
+token_budget_total = 3500000
 on_budget_exhausted = "pause"
 prompt = """
-この repository の現状を前提に、hardening round の計画を作ってください。
+この repository の現状を前提に、残存課題を潰す次 round の計画を作ってください。
 
-重点論点:
-1. run 中 status 表示の遅れ
-2. failure 時の current state 破壊リスク
-3. codex provider の preflight / diagnostics
-4. inspect warnings の雑音
-5. doctor/show UX
-6. generated file hygiene と `.gitignore`
-7. lightweight codex smoke test の弱さ
-8. acceptance default heuristic の妥当性
+重点:
+- acceptance artifact / verification quality
+- JSON output surface の安定化
+- request normalization edge case
+- router / acceptance retry policy
+- config vs config.sample vs runtime-generated state の境界
+- current/current.next/current.bak と worktree retain policy
+- provider diagnostics
+- tests / smoke / README
 
 plan.md には:
 1. 優先順位つきの作業項目
-2. 具体的な不足点の列挙
+2. 具体的な不足点
 3. 変更対象ファイル
 4. verification 計画
 を書いてください。
@@ -95,17 +95,18 @@ mode = "mutate"
 inputs = ["plan.md"]
 outputs = ["implement.md"]
 max_auto_continue = 5
-token_budget_total = 12000000
+token_budget_total = 13000000
 on_budget_exhausted = "pause"
 prompt = """
 plan.md に従って実装してください。
 
 今回の重点:
-- status/progress が run 中に自然に見えること
-- current state の扱いを今より安全にすること
-- codex diagnostics を改善すること
-- generated file / .gitignore / README の整合
-- lightweight codex smoke test の強化
+- acceptance quality
+- JSON/human-readable CLI contract quality
+- request/router edge case quality
+- config/sample/runtime boundary clarity
+- backup/worktree policy clarity
+- stronger tests and smoke coverage
 
 README とテストも必要に応じて更新してください。
 
@@ -126,7 +127,7 @@ mode = "inspect"
 inputs = ["plan.md", "implement.md"]
 outputs = ["review.md"]
 max_auto_continue = 3
-token_budget_total = 3000000
+token_budget_total = 3500000
 on_budget_exhausted = "pause"
 on_insufficient = "rework"
 rework_target = "implement"
@@ -134,11 +135,11 @@ prompt = """
 変更をレビューしてください。
 
 重点:
-- status/progress 修正が本当に効いているか
-- current state 管理の regressions がないか
-- provider diagnostics の改善が中途半端でないか
-- generated file hygiene と README の説明が一致しているか
-- smoke test がまだ弱くないか
+- acceptance の説明と verification が shallow でないか
+- JSON surface が半端でないか
+- request/router quality が superficial でないか
+- config/sample/runtime boundary がまだ曖昧でないか
+- tests / README が十分か
 
 review.md は findings first, summary second で書いてください。
 問題が残るなら insufficient にしてください。
@@ -179,5 +180,5 @@ prompt = """
 - `go build ./cmd/orxtr2`
 
 可能なら lightweight codex smoke path の妥当性も確認してください。
-acceptance.md には結果要約と残制約だけを書いてください。
+acceptance.md には結果要約と残制約だけでなく、何を確認したかも簡潔に書いてください。
 """

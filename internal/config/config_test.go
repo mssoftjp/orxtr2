@@ -30,6 +30,9 @@ func TestDefaultUsesCodexCatalog(t *testing.T) {
 	if got := cfg.Acceptance.Commands; len(got) != 2 || got[0] != "go test ./..." || got[1] != "go build ./cmd/orxtr2" {
 		t.Fatalf("acceptance commands = %#v", got)
 	}
+	if cfg.Acceptance.Heuristic == "" {
+		t.Fatal("expected acceptance heuristic")
+	}
 }
 
 func TestDefaultFallsBackToGoBuildAllWhenCmdOrxtr2Missing(t *testing.T) {
@@ -39,6 +42,20 @@ func TestDefaultFallsBackToGoBuildAllWhenCmdOrxtr2Missing(t *testing.T) {
 	}
 	cfg := Default(root)
 	if got := cfg.Acceptance.Commands; len(got) != 2 || got[1] != "go build ./..." {
+		t.Fatalf("acceptance commands = %#v", got)
+	}
+}
+
+func TestDefaultUsesSingleCmdTargetWhenOnlyOneExists(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte("module example.com/test\n\ngo 1.24.0\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile(go.mod): %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "cmd", "demo"), 0o755); err != nil {
+		t.Fatalf("MkdirAll(cmd/demo): %v", err)
+	}
+	cfg := Default(root)
+	if got := cfg.Acceptance.Commands; len(got) != 2 || got[1] != "go build ./cmd/demo" {
 		t.Fatalf("acceptance commands = %#v", got)
 	}
 }
@@ -57,6 +74,27 @@ func TestInitAndLoad(t *testing.T) {
 	}
 	if cfg.Version != 1 {
 		t.Fatalf("version = %d", cfg.Version)
+	}
+}
+
+func TestLoadResolvedPrefersSampleWhenWorkspaceConfigMissing(t *testing.T) {
+	root := t.TempDir()
+	cfg := Default(root)
+	if err := os.MkdirAll(filepath.Join(root, ".orxtr2"), 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := write(filepath.Join(root, ".orxtr2", SampleFileName), cfg); err != nil {
+		t.Fatalf("write sample: %v", err)
+	}
+	loaded, source, err := LoadResolved(root)
+	if err != nil {
+		t.Fatalf("LoadResolved: %v", err)
+	}
+	if source.Kind != "sample" {
+		t.Fatalf("source = %+v", source)
+	}
+	if loaded.DefaultProvider != cfg.DefaultProvider {
+		t.Fatalf("loaded config = %+v", loaded)
 	}
 }
 

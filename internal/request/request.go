@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
 
 	"github.com/mssoftjp/orxtr2/internal/config"
@@ -97,14 +98,14 @@ func Build(ctx context.Context, raw, source string, ws workspace.Info, phases []
 		PhaseCatalogNames: phaseNames(phases),
 	}
 	sections := parseSections(raw)
-	detail.Goal = firstNonEmpty(firstLine(sections["goal"]), firstLine(sections["mission"]), firstSentence(raw))
-	detail.Tasks = bullets(sections["tasks"])
-	detail.DoneWhen = bullets(sections["done when"])
-	detail.Constraints.Required = append(detail.Constraints.Required, bullets(sections["hard constraints"])...)
-	detail.Constraints.Required = append(detail.Constraints.Required, bullets(sections["requirements"])...)
-	detail.Constraints.Forbidden = bullets(sections["forbidden actions"])
-	detail.Assumptions.Allowed = bullets(sections["allowed assumptions"])
-	detail.Notes = append(detail.Notes, bullets(sections["notes"])...)
+	detail.Goal = firstNonEmpty(sectionFirstValue(sections, "goal"), sectionFirstValue(sections, "mission"), firstSentence(raw))
+	detail.Tasks = sectionItems(sections, "tasks")
+	detail.DoneWhen = doneWhenItems(sections["done_when"])
+	detail.Constraints.Required = append(detail.Constraints.Required, sectionItems(sections, "constraints_required")...)
+	detail.Constraints.Required = append(detail.Constraints.Required, sectionItems(sections, "requirements")...)
+	detail.Constraints.Forbidden = sectionItems(sections, "constraints_forbidden")
+	detail.Assumptions.Allowed = sectionItems(sections, "assumptions_allowed")
+	detail.Notes = append(detail.Notes, sectionItems(sections, "notes")...)
 	if len(detail.ProvidedArtifacts) == 0 {
 		detail.ProvidedArtifacts = parseArtifacts(raw)
 	}
@@ -125,7 +126,7 @@ func Build(ctx context.Context, raw, source string, ws workspace.Info, phases []
 		if len(detail.DoneWhen) == 0 {
 			detail.DoneWhen = trimNonEmpty(result.DoneWhen)
 		}
-		detail.Notes = append(detail.Notes, trimNonEmpty(result.Notes)...)
+		detail.Notes = append(detail.Notes, prefixItems(trimNonEmpty(result.Notes), "compiler: ")...)
 	}
 	if strings.TrimSpace(detail.Goal) == "" {
 		detail.Goal = firstSentence(raw)
@@ -135,6 +136,8 @@ func Build(ctx context.Context, raw, source string, ws workspace.Info, phases []
 	}
 	detail.Constraints.Required = trimNonEmpty(detail.Constraints.Required)
 	detail.Constraints.Forbidden = trimNonEmpty(detail.Constraints.Forbidden)
+	detail.Assumptions.Allowed = trimNonEmpty(detail.Assumptions.Allowed)
+	detail.Notes = dedupeTrimmed(detail.Notes)
 	return detail, usedCompiler, nil
 }
 
@@ -156,8 +159,15 @@ func parseSections(raw string) map[string]string {
 	current := "body"
 	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "## ") {
-			current = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(trimmed, "## ")))
+		if name, ok := normalizeHeading(trimmed); ok {
+			current = name
+			continue
+		}
+		if name, value, ok := inlineLabel(trimmed); ok {
+			if existing := strings.TrimSpace(value); existing != "" {
+				sections[name] += existing + "\n"
+			}
+			current = name
 			continue
 		}
 		sections[current] += line + "\n"
@@ -173,6 +183,8 @@ func bullets(section string) []string {
 		switch {
 		case strings.HasPrefix(trimmed, "- "):
 			out = append(out, strings.TrimSpace(trimmed[2:]))
+		case strings.HasPrefix(trimmed, "* "):
+			out = append(out, strings.TrimSpace(trimmed[2:]))
 		case regexp.MustCompile(`^\d+\.\s+`).MatchString(trimmed):
 			parts := regexp.MustCompile(`^\d+\.\s+`).ReplaceAllString(trimmed, "")
 			out = append(out, strings.TrimSpace(parts))
@@ -181,8 +193,41 @@ func bullets(section string) []string {
 	return trimNonEmpty(out)
 }
 
+func sectionItems(sections map[string]string, key string) []string {
+	return normalizedSectionItems(key, sections[key])
+}
+
+func normalizedSectionItems(key, section string) []string {
+	if items := bullets(section); len(items) > 0 {
+		return items
+	}
+	if items := compactLines(section); len(items) > 1 {
+		return items
+	}
+	switch key {
+	case "done_when":
+		return splitSentences(paragraphs(section))
+	case "constraints_required", "constraints_forbidden", "requirements", "assumptions_allowed":
+		return splitSentences(paragraphs(section))
+	default:
+		return paragraphs(section)
+	}
+}
+
+func doneWhenItems(section string) []string {
+	items := normalizedSectionItems("done_when", section)
+	if len(items) > 1 {
+		return items
+	}
+	candidate := firstNonEmpty(items...)
+	if shouldEscalateAmbiguousDoneWhen(candidate) {
+		return nil
+	}
+	return items
+}
+
 func parseArtifacts(raw string) []ProvidedArtifact {
-	section := parseSections(raw)["provided artifacts"]
+	section := parseSections(raw)["provided_artifacts"]
 	lines := strings.Split(section, "\n")
 	var out []ProvidedArtifact
 	for _, line := range lines {
@@ -217,6 +262,33 @@ func firstSentence(s string) string {
 	return ""
 }
 
+func paragraphs(section string) []string {
+	var out []string
+	for _, paragraph := range strings.Split(section, "\n\n") {
+		paragraph = normalizeWhitespace(paragraph)
+		if paragraph == "" {
+			continue
+		}
+		if strings.HasPrefix(paragraph, "#") {
+			continue
+		}
+		out = append(out, paragraph)
+	}
+	return trimNonEmpty(out)
+}
+
+func compactLines(section string) []string {
+	var out []string
+	for _, line := range strings.Split(section, "\n") {
+		line = normalizeWhitespace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		out = append(out, line)
+	}
+	return trimNonEmpty(out)
+}
+
 func trimNonEmpty(items []string) []string {
 	var out []string
 	for _, item := range items {
@@ -235,6 +307,155 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
+}
+
+func sectionFirstValue(sections map[string]string, key string) string {
+	if items := sectionItems(sections, key); len(items) > 0 {
+		return items[0]
+	}
+	return firstLine(sections[key])
+}
+
+func normalizeHeading(line string) (string, bool) {
+	if !strings.HasPrefix(line, "#") {
+		return "", false
+	}
+	title := strings.TrimLeft(line, "#")
+	return canonicalSection(title)
+}
+
+func inlineLabel(line string) (string, string, bool) {
+	trimmed := strings.TrimSpace(line)
+	for _, wrapper := range []string{"**", "__", "`"} {
+		trimmed = strings.TrimPrefix(trimmed, wrapper)
+		trimmed = strings.TrimSuffix(trimmed, wrapper)
+	}
+	for _, label := range labelOrder() {
+		prefixes := []string{
+			label + ":",
+			label + " -",
+		}
+		for _, prefix := range prefixes {
+			if strings.HasPrefix(strings.ToLower(trimmed), prefix) {
+				name, ok := canonicalSection(label)
+				if !ok {
+					return "", "", false
+				}
+				value := strings.TrimSpace(trimmed[len(prefix):])
+				value = strings.TrimPrefix(value, ":")
+				value = strings.TrimSpace(value)
+				return name, value, true
+			}
+		}
+	}
+	return "", "", false
+}
+
+func canonicalSection(name string) (string, bool) {
+	key := strings.ToLower(normalizeWhitespace(name))
+	switch key {
+	case "goal":
+		return "goal", true
+	case "mission":
+		return "mission", true
+	case "tasks", "task", "work items":
+		return "tasks", true
+	case "done when", "done_when", "acceptance", "acceptance criteria", "success criteria":
+		return "done_when", true
+	case "hard constraints", "constraints", "required constraints":
+		return "constraints_required", true
+	case "requirements", "required":
+		return "requirements", true
+	case "forbidden actions", "forbidden", "forbidden constraints":
+		return "constraints_forbidden", true
+	case "allowed assumptions", "assumptions", "allowed":
+		return "assumptions_allowed", true
+	case "notes", "note":
+		return "notes", true
+	case "provided artifacts", "artifacts":
+		return "provided_artifacts", true
+	default:
+		return "", false
+	}
+}
+
+func labelOrder() []string {
+	labels := []string{
+		"done when",
+		"forbidden actions",
+		"allowed assumptions",
+		"hard constraints",
+		"provided artifacts",
+		"acceptance criteria",
+		"success criteria",
+		"requirements",
+		"constraints",
+		"assumptions",
+		"mission",
+		"tasks",
+		"goal",
+		"notes",
+	}
+	sort.Slice(labels, func(i, j int) bool { return len(labels[i]) > len(labels[j]) })
+	return labels
+}
+
+func normalizeWhitespace(value string) string {
+	return strings.Join(strings.Fields(strings.TrimSpace(value)), " ")
+}
+
+func splitSentences(items []string) []string {
+	var out []string
+	splitter := regexp.MustCompile(`(?:[.;]\s+|\n+)`)
+	for _, item := range items {
+		item = normalizeWhitespace(item)
+		if item == "" {
+			continue
+		}
+		parts := splitter.Split(item, -1)
+		if len(parts) == 1 {
+			out = append(out, item)
+			continue
+		}
+		for _, part := range parts {
+			part = strings.TrimSpace(part)
+			part = strings.TrimSuffix(part, ".")
+			part = strings.TrimSuffix(part, ";")
+			if part != "" {
+				out = append(out, part)
+			}
+		}
+	}
+	return trimNonEmpty(out)
+}
+
+func shouldEscalateAmbiguousDoneWhen(value string) bool {
+	value = strings.ToLower(normalizeWhitespace(value))
+	if value == "" {
+		return false
+	}
+	return value == "done" || value == "complete" || value == "looks good" || value == "finished" || value == "works"
+}
+
+func prefixItems(items []string, prefix string) []string {
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		out = append(out, prefix+item)
+	}
+	return out
+}
+
+func dedupeTrimmed(items []string) []string {
+	seen := map[string]struct{}{}
+	var out []string
+	for _, item := range trimNonEmpty(items) {
+		if _, ok := seen[item]; ok {
+			continue
+		}
+		seen[item] = struct{}{}
+		out = append(out, item)
+	}
+	return out
 }
 
 func buildCompilerPrompt(raw string) string {

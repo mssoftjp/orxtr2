@@ -18,21 +18,45 @@ The router can still choose a retry when needed, but the standard path is determ
 ```bash
 go run ./cmd/orxtr2 init
 go run ./cmd/orxtr2 doctor
+go run ./cmd/orxtr2 doctor --json
 go run ./cmd/orxtr2 run "README と CLI を整理して go test ./... を通す"
 go run ./cmd/orxtr2 run -f request.md
 go run ./cmd/orxtr2 show status
+go run ./cmd/orxtr2 show status --json
+go run ./cmd/orxtr2 show router --json
 go run ./cmd/orxtr2 show detail
 go run ./cmd/orxtr2 show phase implement
 ```
 
-`doctor` reports the primary provider, the standard flow, worktree mode, and configured acceptance commands. `show` returns quiet `no current run...` messages until the first run has created `.orxtr2/current/`.
+`doctor` reports `workspace_root`, `invocation_cwd`, `execution_root`, config source, provider health, worktree state, backup state, and acceptance commands. `show status` uses the same vocabulary for the current run. `show router --json` exposes the latest router decision, including whether it came from deterministic policy, the router model, or fallback.
+
+The JSON surfaces are intentionally stable now:
+
+- `doctor --json` always returns `version`, `config_source`, `current_run`, `worktree`, `backup`, and `acceptance`
+- `show status --json` always returns `version`, `config_source`, `current_run`, `worktree`, and `backup`, even when there is no current run or the workspace config is broken
+- `show router --json` always returns `version`, `path`, and `router.present`, even when no router decision has been written yet
 
 `show status` is intended to be polled while `run` is active. The status file is written before each phase starts, so a long `implement` or `review` step still exposes the current phase, step number, execution root, and worktree mode.
+
+## Config And Runtime Boundary
+
+`.orxtr2/config.json` is workspace-owned configuration. It is not runtime-generated and is no longer ignored by default. Check it in if the workspace should share the same catalog, provider, worktree, and acceptance settings.
+
+If you want a checked-in template without making it active, keep `.orxtr2/config.sample.json` in the repo and let `doctor` show it as the current config source when `config.json` is absent.
+
+Runtime-generated state is limited to:
+
+- `.orxtr2/current/`
+- `.orxtr2/current.next/`
+- `.orxtr2/current.bak/`
+- the managed worktree root outside the repo when worktrees are enabled
 
 ## Runtime Layout
 
 ```text
 .orxtr2/
+  config.json
+  config.sample.json
   current/
     request.md
     detail.json
@@ -50,9 +74,27 @@ go run ./cmd/orxtr2 show phase implement
     router/
       01.json
       latest.json
+  current.bak/
 ```
 
-`config.json` is workspace-local and ignored by default. Generate it with `orxtr2 init` when you want to pin settings in your checkout. Runtime state under `.orxtr2/current/` is always generated and should not be committed.
+`current.next/` is a staging directory. A new run is written there first, then promoted into `current/` only after the initial runtime state is ready. The previous `current/` is moved to `current.bak/` during that promotion.
+
+`current.bak/` is the previously promoted run snapshot. It is retained for crash safety and quick inspection, then replaced on the next successful promotion from `current.next/` into `current/`.
+
+Managed worktrees are retained for inspection after a run, then cleaned up at the start of the next `orxtr2 run` before reuse. The policy and fallback reason are written into `.orxtr2/current/worktree.json` and surfaced by `doctor` / `show status`.
+
+## Request And Routing Notes
+
+Request normalization accepts both sectioned Markdown and plain-text labels such as `Goal:`, `Tasks:`, `Done when:`, `Constraints:`, `Forbidden actions:`, and `Allowed assumptions:`. Numbered lists, inline labels, and short paragraph lists are merged into the normalized request detail. `Done when:` and constraint paragraphs are split into sentence-level items when that is clearer, while obviously vague completion text falls back to the compiler pass.
+
+Routing is deterministic on the happy path:
+
+- `plan -> implement -> review -> acceptance`
+- terminal phase states stay terminal
+- acceptance success finishes the run
+- acceptance failure retries from `implement` only while implement budget remains
+
+The router model is reserved for exception handling, primarily acceptance failures or cases where the deterministic policy cannot explain the next step.
 
 ## Verification
 
@@ -69,9 +111,16 @@ Optional real codex smoke path with a lightweight model:
 ORXTR2_E2E_CODEX=1 go test ./internal/app -run TestE2ECodexMiniFlow -count=1
 ```
 
-That smoke test is opt-in, requires working codex credentials, and forces `gpt-5.4-mini` for compiler, router, and agent phases.
+That smoke test is opt-in, requires working codex credentials, and forces `gpt-5.4-mini` for compiler, router, and agent phases. It verifies final `task_state`, a concrete file change, the acceptance artifact contents, and the JSON status/router surfaces.
 
-The default Go acceptance heuristic is intentionally small. If `./cmd/orxtr2` exists, the generated config uses `go build ./cmd/orxtr2`; otherwise it falls back to `go build ./...`.
+The default Go acceptance heuristic is intentionally small but less `orxtr2`-specific now:
+
+- always add `go test ./...`
+- prefer `go build ./cmd/orxtr2` when that target exists
+- otherwise prefer the only `cmd/*` target when there is exactly one
+- otherwise fall back to `go build ./...`
+
+`doctor` prints the heuristic reason so the default is easy to audit before the first run. Provider diagnostics are also more direct: auth failures point to `codex login`, capability failures point to upgrading the CLI, structured-output failures mention the required flags, and repo-check failures explain when git-repo context matters.
 
 ## Constraints
 
