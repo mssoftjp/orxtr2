@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-func TestDefaultUsesNinePhaseCatalog(t *testing.T) {
+func TestDefaultUsesSixPhaseCatalog(t *testing.T) {
 	root := t.TempDir()
 	if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte("module example.com/test\n\ngo 1.24.0\n"), 0o644); err != nil {
 		t.Fatalf("WriteFile(go.mod): %v", err)
@@ -20,21 +20,18 @@ func TestDefaultUsesNinePhaseCatalog(t *testing.T) {
 	if cfg.DefaultProvider != "codex" {
 		t.Fatalf("default provider = %q", cfg.DefaultProvider)
 	}
-	wantNames := []string{"plan1", "plan2", "implement", "check", "review", "fix", "review2", "fix2", "acceptance"}
+	wantNames := []string{"plan", "implement", "check", "review", "fix", "acceptance"}
 	if got := phaseNames(cfg.Phases); !reflect.DeepEqual(got, wantNames) {
 		t.Fatalf("phase names = %#v", got)
 	}
 	if cfg.Phases[0].Provider != "claude" || cfg.Phases[0].Model != "claude-opus-4-6" || cfg.Phases[0].Fallback == nil {
-		t.Fatalf("plan1 = %+v", cfg.Phases[0])
+		t.Fatalf("plan = %+v", cfg.Phases[0])
 	}
-	if cfg.Phases[1].Provider != "codex" || cfg.Phases[1].Model != "gpt-5.4" || cfg.Phases[1].Effort != "high" {
-		t.Fatalf("plan2 = %+v", cfg.Phases[1])
+	if cfg.Phases[2].Model != "gpt-5.4-mini" {
+		t.Fatalf("check model = %q", cfg.Phases[2].Model)
 	}
-	if cfg.Phases[3].Model != "gpt-5.4-mini" {
-		t.Fatalf("check model = %q", cfg.Phases[3].Model)
-	}
-	if cfg.Phases[4].Fallback == nil || cfg.Phases[6].Fallback == nil {
-		t.Fatalf("review fallbacks missing: review=%+v review2=%+v", cfg.Phases[4], cfg.Phases[6])
+	if cfg.Phases[3].Fallback == nil {
+		t.Fatalf("review fallback missing: review=%+v", cfg.Phases[3])
 	}
 	if got := cfg.Acceptance.Commands; len(got) != 2 || got[0] != "go test ./..." || got[1] != "go build ./cmd/orxtr2" {
 		t.Fatalf("acceptance commands = %#v", got)

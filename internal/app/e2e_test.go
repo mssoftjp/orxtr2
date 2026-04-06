@@ -87,7 +87,7 @@ func TestE2ECodexMiniFlow(t *testing.T) {
 	if status.TaskState != "done" {
 		t.Fatalf("status task_state = %q\nstdout=%s\nstderr=%s", status.TaskState, stdout.String(), stderr.String())
 	}
-	acceptancePath := filepath.Join(root, ".orxtr2", "current", "phases", "09-acceptance", "acceptance.md")
+	acceptancePath := filepath.Join(root, ".orxtr2", "current", "phases", "06-acceptance", "acceptance.md")
 	acceptanceBody, err := os.ReadFile(acceptancePath)
 	if err != nil {
 		t.Fatalf("missing acceptance artifact: %v", err)

@@ -79,8 +79,8 @@ func TestDoctorPrefersPrimaryCodexProvider(t *testing.T) {
 		"config_sample:",
 		"provider[codex]: ready",
 		"provider[claude]:",
-		"phase[plan1]: claude/claude-opus-4-6/high fallback=codex/gpt-5.4/high selected=codex resolution=fallback_ready",
-		"flow: plan1 -> plan2 -> implement -> check -> review -> fix -> review2 -> fix2 -> acceptance",
+		"phase[plan]: claude/claude-opus-4-6/high fallback=codex/gpt-5.4/high selected=codex resolution=fallback_ready",
+		"flow: plan -> implement -> check -> review -> fix -> acceptance",
 		"current_run: none (",
 		"backup: no backup snapshot present",
 	} {
@@ -147,8 +147,8 @@ func TestOverrideProviderConfigUsesCompatibleProfiles(t *testing.T) {
 			t.Fatalf("phase %s fallback should be cleared: %+v", phaseCfg.Name, phaseCfg.Fallback)
 		}
 	}
-	if overridden.Phases[2].Effort != "medium" {
-		t.Fatalf("implement effort = %q", overridden.Phases[2].Effort)
+	if overridden.Phases[1].Effort != "medium" {
+		t.Fatalf("implement effort = %q", overridden.Phases[1].Effort)
 	}
 }
 
@@ -156,7 +156,7 @@ func TestOverrideProviderConfigPromotesFallbackProfiles(t *testing.T) {
 	root := t.TempDir()
 	cfg := config.Default(root)
 	overridden := overrideProviderConfig(cfg, root, "codex")
-	for _, phaseName := range []string{"plan1", "review", "review2"} {
+	for _, phaseName := range []string{"plan", "review"} {
 		var got config.PhaseConfig
 		for _, phaseCfg := range overridden.Phases {
 			if phaseCfg.Name == phaseName {
@@ -168,8 +168,8 @@ func TestOverrideProviderConfigPromotesFallbackProfiles(t *testing.T) {
 			t.Fatalf("%s override = %+v", phaseName, got)
 		}
 	}
-	if overridden.Phases[3].Model != "gpt-5.4-mini" {
-		t.Fatalf("check model = %q", overridden.Phases[3].Model)
+	if overridden.Phases[2].Model != "gpt-5.4-mini" {
+		t.Fatalf("check model = %q", overridden.Phases[2].Model)
 	}
 }
 
@@ -287,7 +287,7 @@ func TestShowStatusReadsCurrentRun(t *testing.T) {
 	if err := l.EnsureRunDirs(); err != nil {
 		t.Fatalf("EnsureRunDirs: %v", err)
 	}
-	status := phase.Status{RunState: "finished", TaskState: "done", CurrentPhase: "acceptance", Summary: "all green", PhaseIndex: 9, TotalPhases: 9, PhaseRuns: map[string]int{"acceptance": 1, "plan1": 1}}
+	status := phase.Status{RunState: "finished", TaskState: "done", CurrentPhase: "acceptance", Summary: "all green", PhaseIndex: 6, TotalPhases: 6, PhaseRuns: map[string]int{"acceptance": 1, "plan": 1}}
 	if err := l.WriteJSON(l.StatusPath, status); err != nil {
 		t.Fatalf("WriteJSON: %v", err)
 	}
@@ -302,8 +302,8 @@ func TestShowStatusReadsCurrentRun(t *testing.T) {
 		"config_source: default (",
 		"state: finished",
 		"task_state: done",
-		"phase: acceptance (9/9)",
-		"phase_runs: acceptance=1, plan1=1",
+		"phase: acceptance (6/6)",
+		"phase_runs: acceptance=1, plan=1",
 		"summary: all green",
 		"backup: no backup snapshot present",
 	} {
@@ -368,7 +368,7 @@ func TestDoctorJSONIncludesProviderHealthAndConfigSource(t *testing.T) {
 	if len(report.ProviderHealth) == 0 || report.ProviderHealth[0].Provider != "codex" || !report.ProviderHealth[0].OK {
 		t.Fatalf("provider health = %+v", report.ProviderHealth)
 	}
-	if len(report.PhaseProviders) == 0 || report.PhaseProviders[0].Phase != "plan1" {
+	if len(report.PhaseProviders) == 0 || report.PhaseProviders[0].Phase != "plan" {
 		t.Fatalf("phase providers = %+v", report.PhaseProviders)
 	}
 }
@@ -501,9 +501,9 @@ func TestShowStatusJSONKeepsStableCurrentRunShapeAcrossStates(t *testing.T) {
 		t.Fatalf("EnsureRunDirs: %v", err)
 	}
 	cases := []phase.Status{
-		{RunState: "running", TaskState: "", CurrentPhase: "implement", PhaseIndex: 3, TotalPhases: 9, StartedAt: "2026-04-06T09:00:00Z", UpdatedAt: "2026-04-06T09:01:00Z", PhaseRuns: map[string]int{"implement": 1}},
-		{RunState: "finished", TaskState: "retryable_error", CurrentPhase: "acceptance", PhaseIndex: 9, TotalPhases: 9, StartedAt: "2026-04-06T09:00:00Z", UpdatedAt: "2026-04-06T09:02:00Z", FinishedAt: "2026-04-06T09:02:00Z", CompletedPhases: []string{"plan1", "plan2", "implement", "check", "review", "fix", "review2", "fix2"}},
-		{RunState: "finished", TaskState: "done", CurrentPhase: "acceptance", PhaseIndex: 9, TotalPhases: 9, StartedAt: "2026-04-06T09:00:00Z", UpdatedAt: "2026-04-06T09:03:00Z", FinishedAt: "2026-04-06T09:03:00Z", CompletedPhases: []string{"plan1", "plan2", "implement", "check", "review", "fix", "review2", "fix2", "acceptance"}},
+		{RunState: "running", TaskState: "", CurrentPhase: "implement", PhaseIndex: 2, TotalPhases: 6, StartedAt: "2026-04-06T09:00:00Z", UpdatedAt: "2026-04-06T09:01:00Z", PhaseRuns: map[string]int{"implement": 1}},
+		{RunState: "finished", TaskState: "retryable_error", CurrentPhase: "acceptance", PhaseIndex: 6, TotalPhases: 6, StartedAt: "2026-04-06T09:00:00Z", UpdatedAt: "2026-04-06T09:02:00Z", FinishedAt: "2026-04-06T09:02:00Z", CompletedPhases: []string{"plan", "implement", "check", "review", "fix"}},
+		{RunState: "finished", TaskState: "done", CurrentPhase: "acceptance", PhaseIndex: 6, TotalPhases: 6, StartedAt: "2026-04-06T09:00:00Z", UpdatedAt: "2026-04-06T09:03:00Z", FinishedAt: "2026-04-06T09:03:00Z", CompletedPhases: []string{"plan", "implement", "check", "review", "fix", "acceptance"}},
 	}
 	for _, status := range cases {
 		if err := l.WriteJSON(l.StatusPath, status); err != nil {

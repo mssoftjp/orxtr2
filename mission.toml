@@ -1,8 +1,8 @@
-goal = "orxtr2 を当初要件により近づけ、phase catalog と provider/model 方針を元の要求に合わせつつ、現在の codex-first 安定性を壊さない形で実装を拡張する。"
+goal = "orxtr2 の codex-first 安定性を維持しつつ、シンプルで実用的な phase catalog と provider/model 方針を保つ。"
 
 tasks = [
-  "default phase catalog を当初要求の `plan1 -> plan2 -> implement -> check -> review -> fix -> review2 -> fix2 -> acceptance` に寄せる",
-  "phase ごとの provider/model/effort 既定値を当初要求に近づける。特に `plan1` は opus4.6 相当、`plan2` は gpt-5.4 high、以降も要求どおりの意図を config に反映する",
+  "default phase catalog を `plan -> implement -> check -> review -> fix -> acceptance` の 6 phase にする",
+  "phase ごとの provider/model/effort 既定値を維持する。`plan` は opus4.6 相当、以降も意図を config に反映する",
   "claude/opus 系が利用できない環境でも runtime が壊れないよう、doctor 表示、provider diagnostics、fallback policy を整える",
   "現在の codex-first 実装を土台に、default config / sample config / README / doctor / tests を新 catalog に合わせて更新する",
   "router と deterministic policy を新しい phase catalog 前提に調整し、標準遷移・review/fix ループ・acceptance retry が自然に読めるようにする",
@@ -13,7 +13,7 @@ tasks = [
 ]
 
 done_criteria = [
-  "default catalog が `plan1, plan2, implement, check, review, fix, review2, fix2, acceptance` になっているか、少なくともその catalog を製品標準として表現している",
+  "default catalog が `plan, implement, check, review, fix, acceptance` になっている",
   "phase ごとの provider/model/effort の既定値が当初要件に近い形で config に反映されている",
   "claude/opus 系が使えない環境でも doctor / run / show が壊れず、診断可能である",
   "router / deterministic policy が新 catalog 前提で整合している",
@@ -38,7 +38,7 @@ forbidden_actions = [
 escalation_triggers = [
   "当初要求どおりの provider/model 指定を入れると現行 runtime contract を大きく壊す場合",
   "claude/opus 系未導入環境での graceful degradation 方針が割れる場合",
-  "9 phase catalog への回帰で current UX や tests の複雑化が大きすぎる場合",
+  "phase catalog の変更で current UX や tests の複雑化が大きすぎる場合",
 ]
 
 auto_response_policy = [
@@ -65,7 +65,7 @@ prompt = """
 この repository の現状を前提に、当初要件との差分を埋める round の計画を作ってください。
 
 重点:
-- default phase catalog を 9 phase に戻す/寄せる
+- default phase catalog を 6 phase で維持する
 - provider/model/effort の既定値を当初要求に近づける
 - claude/opus 未導入環境でも壊れない doctor/run/show
 - router / deterministic policy を新 catalog に合わせる
@@ -94,8 +94,8 @@ prompt = """
 plan.md に従って実装してください。
 
 今回の重点:
-- original requirement alignment
-- 9 phase catalog
+- requirement alignment
+- 6 phase catalog
 - provider/model defaults
 - graceful degradation for unavailable providers
 - router/test/README synchronization
@@ -127,7 +127,7 @@ prompt = """
 変更をレビューしてください。
 
 重点:
-- 9 phase catalog と provider defaults が本当に要件に寄ったか
+- 6 phase catalog と provider defaults が正しいか
 - unavailable provider 時の doctor/run/show が壊れていないか
 - router / retry policy が新 catalog と整合しているか
 - tests と README が十分か

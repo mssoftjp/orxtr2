@@ -123,14 +123,9 @@ func Deterministic(lastPhase string, lastTaskState string, phases []config.Phase
 	case "blocked":
 		return Decision{Decision: "blocked", Reason: "the latest phase blocked further progress", ReasonCode: "terminal_blocked"}, true
 	case "retryable_error":
-		switch lastPhase {
-		case "check", "review":
-			if next, ok := nextRunnablePhase(phases, runs, "fix"); ok {
-				return Decision{Decision: "continue", NextPhase: next, Reason: "the lightweight verification or review found issues; continue to fix before the second review cycle", ReasonCode: "verification_to_fix"}, true
-			}
-		case "review2":
-			if next, ok := nextRunnablePhase(phases, runs, "fix2"); ok {
-				return Decision{Decision: "continue", NextPhase: next, Reason: "the second review still found issues; continue to fix2 before acceptance", ReasonCode: "verification_to_fix2"}, true
+		if isVerificationPhase(lastPhase) {
+			if next, ok := nextRunnablePhaseAfterMatching(phases, runs, lastPhase, isFixPhase); ok {
+				return Decision{Decision: "continue", NextPhase: next, Reason: "the verification phase found issues; continue to the nearest later fix phase before acceptance", ReasonCode: "verification_to_fix"}, true
 			}
 		}
 		return Decision{Decision: "retryable_error", Reason: "the latest phase reported a retryable error", ReasonCode: "terminal_retryable_error"}, true
@@ -145,7 +140,7 @@ func Deterministic(lastPhase string, lastTaskState string, phases []config.Phase
 		return Decision{
 			Decision:   "continue",
 			NextPhase:  next,
-			Reason:     "continue with the next phase in the standard plan1-plan2-implement-check-review-fix-review2-fix2-acceptance flow",
+			Reason:     "continue with the next phase in the standard plan-implement-check-review-fix-acceptance flow",
 			ReasonCode: "catalog_next_phase",
 		}, true
 	}
@@ -175,11 +170,39 @@ func nextRunnablePhase(phases []config.PhaseConfig, runs map[string]int, name st
 	return name, true
 }
 
+func nextRunnablePhaseAfterMatching(phases []config.PhaseConfig, runs map[string]int, after string, match func(config.PhaseConfig) bool) (string, bool) {
+	afterFound := false
+	for _, phase := range phases {
+		if !afterFound {
+			if phase.Name == after {
+				afterFound = true
+			}
+			continue
+		}
+		if !match(phase) {
+			continue
+		}
+		if runs[phase.Name] >= phase.MaxRuns {
+			continue
+		}
+		return phase.Name, true
+	}
+	return "", false
+}
+
+func isVerificationPhase(name string) bool {
+	return name == "check" || strings.HasPrefix(name, "review")
+}
+
+func isFixPhase(phase config.PhaseConfig) bool {
+	return phase.Kind == "agent" && phase.Mode == "mutate" && strings.HasPrefix(phase.Name, "fix")
+}
+
 func buildPrompt(input Input) string {
 	return strings.TrimSpace(fmt.Sprintf(
 		"Decide the next phase only when the normal policy is insufficient.\n"+
-			"Prefer the standard catalog: plan1 -> plan2 -> implement -> check -> review -> fix -> review2 -> fix2 -> acceptance.\n"+
-			"When check or review reports a retryable insufficiency, fix is usually the clearest recovery path. When review2 reports one, fix2 is usually the clearest recovery path.\n"+
+			"Prefer the configured catalog. The default catalog is: plan -> implement -> check -> review -> fix -> acceptance.\n"+
+			"When check or a review phase reports a retryable insufficiency, the nearest later fix phase is usually the clearest recovery path.\n"+
 			"Terminal states from a phase should usually stay terminal unless acceptance failed and rerunning implement is the clearest recovery path.\n"+
 			"Use continue only when another phase should run now. Preserve user questions when the phase needs input.\n\n"+
 			"Last phase: %s\nLast task_state: %s\nAcceptance failed: %t\nRun budget: %s\n\n"+

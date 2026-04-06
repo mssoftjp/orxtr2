@@ -6,18 +6,15 @@ import (
 	"github.com/mssoftjp/orxtr2/internal/config"
 )
 
-func TestDeterministicFollowsNinePhaseCatalog(t *testing.T) {
+func TestDeterministicFollowsSixPhaseCatalog(t *testing.T) {
 	phases := config.Default("/repo").Phases
 	runs := map[string]int{}
 	cases := map[string]string{
-		"plan1":     "plan2",
-		"plan2":     "implement",
+		"plan":      "implement",
 		"implement": "check",
 		"check":     "review",
 		"review":    "fix",
-		"fix":       "review2",
-		"review2":   "fix2",
-		"fix2":      "acceptance",
+		"fix":       "acceptance",
 	}
 	for last, want := range cases {
 		decision, ok := Deterministic(last, "done", phases, runs)
@@ -40,13 +37,26 @@ func TestDeterministicRoutesVerificationFailuresToFixes(t *testing.T) {
 	}{
 		{last: "check", want: "fix"},
 		{last: "review", want: "fix"},
-		{last: "review2", want: "fix2"},
 	}
 	for _, tc := range cases {
 		decision, ok := Deterministic(tc.last, "retryable_error", phases, runs)
 		if !ok || decision.Decision != "continue" || decision.NextPhase != tc.want {
 			t.Fatalf("%s retryable_error = %+v ok=%v", tc.last, decision, ok)
 		}
+	}
+}
+
+func TestDeterministicRoutesCustomReviewRoundsToNearestLaterFixPhase(t *testing.T) {
+	phases := append([]config.PhaseConfig{}, config.Default("/repo").Phases[:5]...)
+	phases = append(phases,
+		config.PhaseConfig{Name: "review2", Kind: "agent", Mode: "inspect", MaxRuns: 2},
+		config.PhaseConfig{Name: "fix2", Kind: "agent", Mode: "mutate", MaxRuns: 2},
+		config.Default("/repo").Phases[5],
+	)
+
+	decision, ok := Deterministic("review2", "retryable_error", phases, map[string]int{})
+	if !ok || decision.Decision != "continue" || decision.NextPhase != "fix2" {
+		t.Fatalf("review2 retryable_error = %+v ok=%v", decision, ok)
 	}
 }
 
@@ -64,11 +74,11 @@ func TestFallbackHandlesAcceptanceRetry(t *testing.T) {
 
 func TestValidateUsesRunBudgets(t *testing.T) {
 	phases := config.Default("/repo").Phases
-	runs := map[string]int{"fix2": 2}
+	runs := map[string]int{"fix": 2}
 	if err := Validate(Decision{Decision: "continue", NextPhase: "implement"}, phases, map[string]int{}); err != nil {
 		t.Fatalf("Validate: %v", err)
 	}
-	if err := Validate(Decision{Decision: "continue", NextPhase: "fix2"}, phases, runs); err == nil {
+	if err := Validate(Decision{Decision: "continue", NextPhase: "fix"}, phases, runs); err == nil {
 		t.Fatal("expected exhausted phase error")
 	}
 }

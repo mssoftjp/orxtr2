@@ -40,20 +40,14 @@ func (f *fakeBroker) Run(_ context.Context, call model.Call) (json.RawMessage, e
 		f.routerRoots = append(f.routerRoots, call.WorkspaceRoot)
 		switch f.routerCalls {
 		case 1:
-			return json.RawMessage(`{"decision":"continue","next_phase":"plan2","reason":"next","questions":[]}`), nil
-		case 2:
 			return json.RawMessage(`{"decision":"continue","next_phase":"implement","reason":"next","questions":[]}`), nil
-		case 3:
+		case 2:
 			return json.RawMessage(`{"decision":"continue","next_phase":"check","reason":"next","questions":[]}`), nil
-		case 4:
+		case 3:
 			return json.RawMessage(`{"decision":"continue","next_phase":"review","reason":"next","questions":[]}`), nil
-		case 5:
+		case 4:
 			return json.RawMessage(`{"decision":"continue","next_phase":"fix","reason":"next","questions":[]}`), nil
-		case 6:
-			return json.RawMessage(`{"decision":"continue","next_phase":"review2","reason":"next","questions":[]}`), nil
-		case 7:
-			return json.RawMessage(`{"decision":"continue","next_phase":"fix2","reason":"next","questions":[]}`), nil
-		case 8:
+		case 5:
 			return json.RawMessage(`{"decision":"continue","next_phase":"acceptance","reason":"next","questions":[]}`), nil
 		default:
 			return json.RawMessage(`{"decision":"done","next_phase":"","reason":"complete","questions":[]}`), nil
@@ -63,21 +57,15 @@ func (f *fakeBroker) Run(_ context.Context, call model.Call) (json.RawMessage, e
 	f.phaseRoots = append(f.phaseRoots, call.WorkspaceRoot)
 	switch f.phaseCalls {
 	case 1:
-		return json.RawMessage(`{"task_state":"done","summary_md":"plan1 done","next_action":"plan2","questions":[],"warnings":[],"artifacts":{"plan1.md":"# plan1\n"}}`), nil
+		return json.RawMessage(`{"task_state":"done","summary_md":"plan done","next_action":"implement","questions":[],"warnings":[],"artifacts":{"plan.md":"# plan\n"}}`), nil
 	case 2:
-		return json.RawMessage(`{"task_state":"done","summary_md":"plan2 done","next_action":"implement","questions":[],"warnings":[],"artifacts":{"plan2.md":"# plan2\n"}}`), nil
-	case 3:
 		return json.RawMessage(`{"task_state":"done","summary_md":"implement done","next_action":"check","questions":[],"warnings":[],"artifacts":{"implement.md":"# implement\n"}}`), nil
-	case 4:
+	case 3:
 		return json.RawMessage(`{"task_state":"done","summary_md":"check done","next_action":"review","questions":[],"warnings":[],"artifacts":{"check.md":"# check\n"}}`), nil
-	case 5:
+	case 4:
 		return json.RawMessage(`{"task_state":"done","summary_md":"review done","next_action":"fix","questions":[],"warnings":[],"artifacts":{"review.md":"# review\n"}}`), nil
-	case 6:
-		return json.RawMessage(`{"task_state":"done","summary_md":"fix done","next_action":"review2","questions":[],"warnings":[],"artifacts":{"fix.md":"# fix\n"}}`), nil
-	case 7:
-		return json.RawMessage(`{"task_state":"done","summary_md":"review2 done","next_action":"fix2","questions":[],"warnings":[],"artifacts":{"review2.md":"# review2\n"}}`), nil
-	case 8:
-		return json.RawMessage(`{"task_state":"done","summary_md":"fix2 done","next_action":"acceptance","questions":[],"warnings":[],"artifacts":{"fix2.md":"# fix2\n"}}`), nil
+	case 5:
+		return json.RawMessage(`{"task_state":"done","summary_md":"fix done","next_action":"acceptance","questions":[],"warnings":[],"artifacts":{"fix.md":"# fix\n"}}`), nil
 	default:
 		return json.RawMessage(`{"goal":"goal","tasks":["t"],"done_when":["d"],"notes":[]}`), nil
 	}
@@ -117,11 +105,10 @@ func TestRuntimeRunWritesCurrentLayout(t *testing.T) {
 	}
 	for _, path := range []string{
 		filepath.Join(root, ".orxtr2", "current", "detail.json"),
-		filepath.Join(root, ".orxtr2", "current", "phases", "01-plan1", "plan1.md"),
-		filepath.Join(root, ".orxtr2", "current", "phases", "02-plan2", "plan2.md"),
-		filepath.Join(root, ".orxtr2", "current", "phases", "03-implement", "implement.md"),
-		filepath.Join(root, ".orxtr2", "current", "phases", "05-review", "review.md"),
-		filepath.Join(root, ".orxtr2", "current", "phases", "09-acceptance", "acceptance.md"),
+		filepath.Join(root, ".orxtr2", "current", "phases", "01-plan", "plan.md"),
+		filepath.Join(root, ".orxtr2", "current", "phases", "02-implement", "implement.md"),
+		filepath.Join(root, ".orxtr2", "current", "phases", "04-review", "review.md"),
+		filepath.Join(root, ".orxtr2", "current", "phases", "06-acceptance", "acceptance.md"),
 		filepath.Join(root, ".orxtr2", "current", "router", "latest.json"),
 	} {
 		if _, err := os.Stat(path); err != nil {
@@ -161,7 +148,7 @@ func TestRuntimeRunWritesLivePhaseStatusBeforePhaseCompletes(t *testing.T) {
 	if err := json.Unmarshal(data, &status); err != nil {
 		t.Fatalf("Unmarshal(status): %v", err)
 	}
-	if status.CurrentPhase != "plan1" || status.PhaseIndex != 1 || status.TotalPhases != 1 {
+	if status.CurrentPhase != "plan" || status.PhaseIndex != 1 || status.TotalPhases != 1 {
 		t.Fatalf("live status = %+v", status)
 	}
 	close(broker.releasePhase)
@@ -393,7 +380,7 @@ func TestRuntimeRunRetriesFromImplementAfterAcceptanceFailure(t *testing.T) {
 	if broker.routerCalls == 0 {
 		t.Fatal("expected router call after acceptance failure")
 	}
-	data, err := os.ReadFile(filepath.Join(root, ".orxtr2", "current", "router", "09.json"))
+	data, err := os.ReadFile(filepath.Join(root, ".orxtr2", "current", "router", "06.json"))
 	if err != nil {
 		t.Fatalf("ReadFile(router): %v", err)
 	}
@@ -649,21 +636,15 @@ func (w *warningBroker) Run(_ context.Context, call model.Call) (json.RawMessage
 	w.phaseCalls++
 	switch w.phaseCalls {
 	case 1:
-		return json.RawMessage(`{"task_state":"done","summary_md":"plan1","next_action":"plan2","questions":[],"warnings":["plan1 warning"],"artifacts":{"plan1.md":"# plan1\n"}}`), nil
+		return json.RawMessage(`{"task_state":"done","summary_md":"plan","next_action":"implement","questions":[],"warnings":["plan warning"],"artifacts":{"plan.md":"# plan\n"}}`), nil
 	case 2:
-		return json.RawMessage(`{"task_state":"done","summary_md":"plan2","next_action":"implement","questions":[],"warnings":["plan2 warning"],"artifacts":{"plan2.md":"# plan2\n"}}`), nil
-	case 3:
 		return json.RawMessage(`{"task_state":"done","summary_md":"implement","next_action":"check","questions":[],"warnings":["implement warning"],"artifacts":{"implement.md":"# implement\n"}}`), nil
-	case 4:
+	case 3:
 		return json.RawMessage(`{"task_state":"done","summary_md":"check","next_action":"review","questions":[],"warnings":["check warning"],"artifacts":{"check.md":"# check\n"}}`), nil
-	case 5:
+	case 4:
 		return json.RawMessage(`{"task_state":"done","summary_md":"review","next_action":"fix","questions":[],"warnings":["review warning"],"artifacts":{"review.md":"# review\n"}}`), nil
-	case 6:
-		return json.RawMessage(`{"task_state":"done","summary_md":"fix","next_action":"review2","questions":[],"warnings":["fix warning"],"artifacts":{"fix.md":"# fix\n"}}`), nil
-	case 7:
-		return json.RawMessage(`{"task_state":"done","summary_md":"review2","next_action":"fix2","questions":[],"warnings":["review2 warning"],"artifacts":{"review2.md":"# review2\n"}}`), nil
-	case 8:
-		return json.RawMessage(`{"task_state":"done","summary_md":"fix2","next_action":"acceptance","questions":[],"warnings":["fix2 warning"],"artifacts":{"fix2.md":"# fix2\n"}}`), nil
+	case 5:
+		return json.RawMessage(`{"task_state":"done","summary_md":"fix","next_action":"acceptance","questions":[],"warnings":["fix warning"],"artifacts":{"fix.md":"# fix\n"}}`), nil
 	default:
 		return nil, errors.New("unexpected phase call")
 	}
@@ -698,18 +679,12 @@ func (a *acceptanceRetryBroker) Run(_ context.Context, call model.Call) (json.Ra
 	case "inspect":
 		name := "phase"
 		switch {
-		case strings.Contains(call.Prompt, "Current phase: plan1"):
-			name = "plan1"
-		case strings.Contains(call.Prompt, "Current phase: plan2"):
-			name = "plan2"
+		case strings.Contains(call.Prompt, "Current phase: plan"):
+			name = "plan"
 		case strings.Contains(call.Prompt, "Current phase: check"):
 			name = "check"
-		case strings.Contains(call.Prompt, "Current phase: review2"):
-			name = "review2"
 		case strings.Contains(call.Prompt, "Current phase: review"):
 			name = "review"
-		case strings.Contains(call.Prompt, "Current phase: fix2"):
-			name = "fix2"
 		case strings.Contains(call.Prompt, "Current phase: fix"):
 			name = "fix"
 		}

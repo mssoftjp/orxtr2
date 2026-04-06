@@ -37,7 +37,7 @@ func TestBuildWithoutCompilerWhenSectionsExist(t *testing.T) {
 }
 
 func TestBuildParsesArtifacts(t *testing.T) {
-	raw := "## Provided Artifacts\n### plan1.md\ntext\n### plan2.md\ntext\n"
+	raw := "## Provided Artifacts\n### plan.md\ntext\n### implement.md\ntext\n"
 	detail, _, err := Build(context.Background(), raw, "inline", workspace.Info{Root: "/repo"}, config.Default("/repo").Phases, nil, "codex", nil)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
