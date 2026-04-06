@@ -45,6 +45,25 @@ func (*countingBrokerStub) Run(context.Context, model.Call) (json.RawMessage, er
 	return nil, errors.New("unexpected run")
 }
 
+type blockingRunBroker struct {
+	phaseStarted chan struct{}
+	releasePhase chan struct{}
+}
+
+func (*blockingRunBroker) Check(context.Context, string) error { return nil }
+
+func (b *blockingRunBroker) Run(_ context.Context, call model.Call) (json.RawMessage, error) {
+	if strings.Contains(call.SchemaJSON, `"done_when"`) {
+		return json.RawMessage(`{"goal":"goal","tasks":["task"],"done_when":["done"],"notes":[]}`), nil
+	}
+	if strings.Contains(call.SchemaJSON, `"decision"`) {
+		return json.RawMessage(`{"decision":"done","next_phase":"","reason":"complete","questions":[]}`), nil
+	}
+	close(b.phaseStarted)
+	<-b.releasePhase
+	return json.RawMessage(`{"task_state":"done","summary_md":"plan done","next_action":"none","questions":[],"warnings":[],"artifacts":{"plan.md":"# plan\n"}}`), nil
+}
+
 func TestDoctorPrefersPrimaryCodexProvider(t *testing.T) {
 	root := t.TempDir()
 	oldwd, _ := os.Getwd()
@@ -310,6 +329,62 @@ func TestShowStatusReadsCurrentRun(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Fatalf("status output missing %q:\n%s", want, out)
 		}
+	}
+}
+
+func TestRunReportsActiveWorkspaceRun(t *testing.T) {
+	root := t.TempDir()
+	oldwd, _ := os.Getwd()
+	t.Cleanup(func() { _ = os.Chdir(oldwd) })
+	if err := os.Chdir(root); err != nil {
+		t.Fatalf("Chdir: %v", err)
+	}
+
+	cfg := config.Default(root)
+	cfg.Phases = cfg.Phases[:1]
+	if err := os.MkdirAll(filepath.Join(root, ".orxtr2"), 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		t.Fatalf("MarshalIndent: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".orxtr2", "config.json"), append(data, '\n'), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	broker := &blockingRunBroker{phaseStarted: make(chan struct{}), releasePhase: make(chan struct{})}
+	firstExit := make(chan int, 1)
+	firstStdout := &bytes.Buffer{}
+	firstStderr := &bytes.Buffer{}
+	go func() {
+		firstExit <- (App{Broker: broker}).runRun(context.Background(), []string{"--worktree", "off", "Implement the requested change."}, firstStdout, firstStderr)
+	}()
+	<-broker.phaseStarted
+
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+	code := (App{}).runRun(context.Background(), []string{"--worktree", "off", "Implement the requested change."}, &stdout, &stderr)
+	if code == 0 {
+		t.Fatal("run unexpectedly succeeded")
+	}
+	if stdout.Len() != 0 {
+		t.Fatalf("run stdout = %q, want empty", stdout.String())
+	}
+	got := stderr.String()
+	for _, want := range []string{
+		"run failed: another run is active in this workspace",
+		"separate workspace or separate clone",
+		"inspect the current state with: orxtr2 show status or orxtr2 show router --json",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("run stderr missing %q:\n%s", want, got)
+		}
+	}
+
+	close(broker.releasePhase)
+	if code := <-firstExit; code != 0 {
+		t.Fatalf("first run exit = %d stdout=%s stderr=%s", code, firstStdout.String(), firstStderr.String())
 	}
 }
 

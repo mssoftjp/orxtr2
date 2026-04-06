@@ -64,7 +64,10 @@ Runtime-generated state is limited to:
 - `.orxtr2/current/`
 - `.orxtr2/current.next/`
 - `.orxtr2/current.bak/`
+- `.orxtr2/run.lock`
 - the managed worktree root outside the repo when worktrees are enabled
+
+Each workspace supports one active `orxtr2 run` at a time. If you need parallel runs, use a separate workspace or separate clone so each run gets its own `.orxtr2` directory.
 
 ## Runtime Layout
 
@@ -97,6 +100,8 @@ Runtime-generated state is limited to:
 `current.next/` is a staging directory. A new run is written there first, then promoted into `current/` only after the initial runtime state is ready. The previous `current/` is moved to `current.bak/` during that promotion.
 
 `current.bak/` is the previously promoted run snapshot. It is retained for crash safety and quick inspection, then replaced on the next successful promotion from `current.next/` into `current/`.
+
+`.orxtr2/run.lock` prevents concurrent `run` commands in the same workspace. If a second run is attempted while one is active, `orxtr2` reports the active phase and current status details from `.orxtr2/current/status.json` when available, then tells you to wait or use a separate workspace / clone.
 
 Managed worktrees are retained for inspection after a run, then cleaned up at the start of the next `orxtr2 run` before reuse. The policy and fallback reason are written into `.orxtr2/current/worktree.json` and surfaced by `doctor` / `show status`.
 

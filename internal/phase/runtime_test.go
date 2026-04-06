@@ -157,6 +157,63 @@ func TestRuntimeRunWritesLivePhaseStatusBeforePhaseCompletes(t *testing.T) {
 	}
 }
 
+func TestRuntimeRunRejectsConcurrentRunInSameWorkspace(t *testing.T) {
+	root := t.TempDir()
+	cfg := config.Default(root)
+	cfg.Phases = cfg.Phases[:1]
+	broker := &blockingPhaseBroker{phaseStarted: make(chan struct{}), releasePhase: make(chan struct{})}
+	rt := Runtime{Broker: broker}
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := rt.Run(context.Background(), RunOptions{
+			Request:       "## Goal\nImplement\n\n## Tasks\n- code\n\n## Done When\n- tests pass\n",
+			RequestSource: "inline",
+			Config:        cfg,
+			Workspace: workspace.Info{
+				Root:          root,
+				InvocationCWD: root,
+			},
+			Layout:       layout.New(root),
+			ProviderHint: "codex",
+			WorktreeMode: "off",
+		})
+		errCh <- err
+	}()
+	<-broker.phaseStarted
+
+	_, err := Runtime{Broker: &fakeBroker{}}.Run(context.Background(), RunOptions{
+		Request:       "## Goal\nImplement\n\n## Tasks\n- code\n\n## Done When\n- tests pass\n",
+		RequestSource: "inline",
+		Config:        cfg,
+		Workspace: workspace.Info{
+			Root:          root,
+			InvocationCWD: root,
+		},
+		Layout:       layout.New(root),
+		ProviderHint: "codex",
+		WorktreeMode: "off",
+	})
+	if err == nil {
+		t.Fatal("expected concurrent run error")
+	}
+	got := err.Error()
+	for _, want := range []string{
+		"another run is active in this workspace",
+		"phase=plan",
+		"updated_at=",
+		"execution_root=" + root,
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("concurrent run error missing %q: %s", want, got)
+		}
+	}
+
+	close(broker.releasePhase)
+	if err := <-errCh; err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+}
+
 func TestRuntimeRunUsesInvocationSubdirForCompilerRouterAndPhase(t *testing.T) {
 	root := t.TempDir()
 	subdir := filepath.Join(root, "pkg", "feature")

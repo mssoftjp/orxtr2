@@ -85,6 +85,17 @@ func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) 
 	if err := opts.Layout.EnsureStore(); err != nil {
 		return FinalResult{}, err
 	}
+	runLock, err := acquireWorkspaceRunLock(filepath.Join(opts.Layout.StoreRoot, "run.lock"))
+	if err != nil {
+		if errors.Is(err, errWorkspaceRunLocked) {
+			status, _ := readRuntimeStatus(opts.Layout.StatusPath)
+			return FinalResult{}, newActiveRunError(status)
+		}
+		return FinalResult{}, err
+	}
+	defer func() {
+		_ = runLock.Release()
+	}()
 	stagedLayout, err := opts.Layout.PrepareNext()
 	if err != nil {
 		return FinalResult{}, err
