@@ -145,7 +145,9 @@ func (CLIBroker) Check(ctx context.Context, provider string) error {
 	if err != nil {
 		return &DiagnosticError{Provider: provider, Kind: DiagnosticInvocation, Summary: "provider preflight setup failed", Detail: err.Error()}
 	}
-	defer os.RemoveAll(tempRoot)
+	defer func() {
+		_ = os.RemoveAll(tempRoot)
+	}()
 	raw, err := (CLIBroker{}).Run(checkCtx, model.Call{
 		Provider:        provider,
 		Mode:            "inspect",

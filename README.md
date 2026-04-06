@@ -1,33 +1,34 @@
 # orxtr2
 
-`orxtr2` is a lightweight local CLI for codex-first workspace execution. It keeps the runtime contract simple: one request, one current run, one readable set of phase outputs, while expressing the original multi-review catalog and provider intent in config.
+`orxtr2` is a lightweight local CLI for codex-first workspace execution. It keeps the runtime contract simple: one request, one current run, one readable set of phase outputs, while expressing the provider intent in config.
 
 ## Standard Flow
 
-The product standard catalog now mirrors the original request more closely:
+The default catalog runs each phase once:
 
-- `plan1`
-- `plan2`
+- `plan`
 - `implement`
 - `check`
 - `review`
 - `fix`
-- `review2`
-- `fix2`
 - `acceptance`
 
 The deterministic path is readable by default:
 
-- `plan1 -> plan2 -> implement -> check -> review -> fix -> review2 -> fix2 -> acceptance`
+- `plan -> implement -> check -> review -> fix -> acceptance`
 - `check` or `review` retryable insufficiency routes to `fix`
-- `review2` retryable insufficiency routes to `fix2`
 - acceptance failure retries from `implement` while its budget remains
 
-Phase artifacts live under `.orxtr2/current/phases/` as `plan1.md`, `plan2.md`, `implement.md`, `check.md`, `review.md`, `fix.md`, `review2.md`, `fix2.md`, and `acceptance.md`.
+Additional plan or review/fix rounds can be configured in the phase catalog when needed, but the default does not assume them.
+
+Phase artifacts live under `.orxtr2/current/phases/` as `plan.md`, `implement.md`, `check.md`, `review.md`, `fix.md`, and `acceptance.md`.
 
 ## Commands
 
 ```bash
+make hooks
+make build
+make ci
 go run ./cmd/orxtr2 init
 go run ./cmd/orxtr2 doctor
 go run ./cmd/orxtr2 doctor --json
@@ -81,15 +82,12 @@ Runtime-generated state is limited to:
       handoff.md
       inputs.json
     phases/
-      01-plan1/
-      02-plan2/
-      03-implement/
-      04-check/
-      05-review/
-      06-fix/
-      07-review2/
-      08-fix2/
-      09-acceptance/
+      01-plan/
+      02-implement/
+      03-check/
+      04-review/
+      05-fix/
+      06-acceptance/
     router/
       01.json
       latest.json
@@ -110,10 +108,9 @@ Request normalization accepts both sectioned Markdown and plain-text labels such
 
 Routing is deterministic on the happy path:
 
-- `plan1 -> plan2 -> implement -> check -> review -> fix -> review2 -> fix2 -> acceptance`
+- `plan -> implement -> check -> review -> fix -> acceptance`
 - terminal phase states stay terminal unless the policy has a defined verification loop
 - `check` / `review` retryable insufficiency continues to `fix`
-- `review2` retryable insufficiency continues to `fix2`
 - acceptance success finishes the run
 - acceptance failure retries from `implement` only while implement budget remains
 
@@ -124,9 +121,12 @@ The router model is reserved for exception handling, primarily acceptance failur
 Normal local verification:
 
 ```bash
-go test ./...
-go build ./cmd/orxtr2
+make build
+make test
+make deps
 ```
+
+Install the shared pre-push hook locally with `make hooks`. The hook keeps the push path lightweight and runs `make lint`, while `make ci` remains the full local verification set before opening or updating a pull request.
 
 Optional real codex smoke path with a lightweight model:
 
@@ -134,7 +134,7 @@ Optional real codex smoke path with a lightweight model:
 ORXTR2_E2E_CODEX=1 go test ./internal/app -run TestE2ECodexMiniFlow -count=1
 ```
 
-That smoke test is opt-in, requires working codex credentials, and keeps the lightweight path codex-mini-first even under the 9-phase catalog. It forces `gpt-5.4-mini` for compiler, router, and agent phases, runs with `--worktree off` in a temp repo, can be launched from a subdirectory, and verifies final `task_state`, the router terminal decision, a concrete file change, acceptance verification scope, and the JSON status/router surfaces.
+That smoke test is opt-in, requires working codex credentials, and keeps the lightweight path codex-mini-first even under the 6-phase catalog. It forces `gpt-5.4-mini` for compiler, router, and agent phases, runs with `--worktree off` in a temp repo, can be launched from a subdirectory, and verifies final `task_state`, the router terminal decision, a concrete file change, acceptance verification scope, and the JSON status/router surfaces.
 
 The default Go acceptance heuristic is intentionally small but less `orxtr2`-specific now:
 
@@ -145,13 +145,22 @@ The default Go acceptance heuristic is intentionally small but less `orxtr2`-spe
 
 `doctor` prints the heuristic reason so the default is easy to audit before the first run. The standard provider policy is:
 
-- `plan1`, `review`, and `review2`: prefer `claude-opus-4-6` with codex `gpt-5.4 high` fallback
-- `plan2`: codex `gpt-5.4 high`
-- `implement`, `fix`, and `fix2`: codex `gpt-5.4 medium`
+- `plan` and `review`: prefer `claude-opus-4-6` with codex `gpt-5.4 high` fallback
+- `implement` and `fix`: codex `gpt-5.4 medium`
 - `check`: codex `gpt-5.4-mini medium`
 - `acceptance`: configured shell commands
 
 If the preferred provider is unavailable, `doctor` shows why and whether fallback can run. Auth failures point to `codex login` or `claude login`, capability failures point to upgrading the relevant CLI, structured-output failures mention the expected flags, and repo-check failures explain when git-repo context matters.
+
+## Release
+
+Tag-based GitHub releases are automated.
+
+```bash
+./scripts/release.sh v0.1.0
+```
+
+That script runs `make ci`, creates the tag, and pushes it. The release workflow then builds tarballs for `darwin` and `linux` on `amd64` / `arm64`, generates checksums, and publishes a GitHub release. If `CHANGELOG.md` exists and contains a matching `## vX.Y.Z` section, that section is used as the release body; otherwise the workflow falls back to a generic note.
 
 ## Constraints
 

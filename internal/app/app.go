@@ -35,7 +35,7 @@ func New() App {
 
 func (a App) Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, usage())
+		writeln(stderr, usage())
 		return 1
 	}
 	switch args[0] {
@@ -48,7 +48,7 @@ func (a App) Run(ctx context.Context, args []string, stdout, stderr io.Writer) i
 	case "show":
 		return a.runShow(args[1:], stdout, stderr)
 	default:
-		fmt.Fprintln(stderr, usage())
+		writeln(stderr, usage())
 		return 1
 	}
 }
@@ -63,15 +63,15 @@ func (a App) runInit(args []string, stdout, stderr io.Writer) int {
 	wd, _ := os.Getwd()
 	ws, err := workspace.Resolve(context.Background(), wd)
 	if err != nil {
-		fmt.Fprintln(stderr, err)
+		writeln(stderr, err)
 		return 1
 	}
 	cfg, err := config.Init(ws.Root, *force)
 	if err != nil {
-		fmt.Fprintln(stderr, err)
+		writeln(stderr, err)
 		return 1
 	}
-	fmt.Fprintf(stdout, "initialized workspace config %s with %d phases\n", config.Path(ws.Root), len(cfg.Phases))
+	writef(stdout, "initialized workspace config %s with %d phases\n", config.Path(ws.Root), len(cfg.Phases))
 	return 0
 }
 
@@ -85,7 +85,7 @@ func (a App) runDoctor(ctx context.Context, args []string, stdout, stderr io.Wri
 	wd, _ := os.Getwd()
 	ws, err := workspace.Resolve(ctx, wd)
 	if err != nil {
-		fmt.Fprintln(stderr, err)
+		writeln(stderr, err)
 		return 1
 	}
 	cfg, source, cfgErr := config.LoadResolved(ws.Root)
@@ -110,19 +110,19 @@ func (a App) runDoctor(ctx context.Context, args []string, stdout, stderr io.Wri
 		return 0
 	}
 	if cfgErr != nil {
-		fmt.Fprintf(stderr, "config error (%s): %s\n", sourceLabel(source.Kind), cfgErr)
+		writef(stderr, "config error (%s): %s\n", sourceLabel(source.Kind), cfgErr)
 		return 1
 	}
-	fmt.Fprintf(stdout, "workspace_root: %s\n", report.WorkspaceRoot)
-	fmt.Fprintf(stdout, "invocation_cwd: %s\n", report.InvocationCWD)
-	fmt.Fprintf(stdout, "execution_root: %s\n", firstOrNone(report.ExecutionRoot))
-	fmt.Fprintf(stdout, "git_repo: %v\n", report.GitRepo)
-	fmt.Fprintf(stdout, "config_source: %s (%s)\n", sourceLabel(report.ConfigSource.Kind), firstOrNone(report.ConfigSource.Path))
-	fmt.Fprintf(stdout, "config_sample: %s\n", report.ConfigSamplePath)
+	writef(stdout, "workspace_root: %s\n", report.WorkspaceRoot)
+	writef(stdout, "invocation_cwd: %s\n", report.InvocationCWD)
+	writef(stdout, "execution_root: %s\n", firstOrNone(report.ExecutionRoot))
+	writef(stdout, "git_repo: %v\n", report.GitRepo)
+	writef(stdout, "config_source: %s (%s)\n", sourceLabel(report.ConfigSource.Kind), firstOrNone(report.ConfigSource.Path))
+	writef(stdout, "config_sample: %s\n", report.ConfigSamplePath)
 	for _, health := range report.ProviderHealth {
-		fmt.Fprintf(stdout, "provider[%s]: %s\n", health.Provider, provider.HumanStatus(health))
+		writef(stdout, "provider[%s]: %s\n", health.Provider, provider.HumanStatus(health))
 		if !health.OK && strings.TrimSpace(health.NextAction) != "" {
-			fmt.Fprintf(stdout, "provider[%s]_next_action: %s\n", health.Provider, health.NextAction)
+			writef(stdout, "provider[%s]_next_action: %s\n", health.Provider, health.NextAction)
 		}
 	}
 	for _, phaseProvider := range report.PhaseProviders {
@@ -134,24 +134,24 @@ func (a App) runDoctor(ctx context.Context, args []string, stdout, stderr io.Wri
 		if strings.TrimSpace(phaseProvider.DiagnosticSummary) != "" {
 			line += " diagnostic=" + phaseProvider.DiagnosticSummary
 		}
-		fmt.Fprintln(stdout, line)
+		writeln(stdout, line)
 	}
-	fmt.Fprintf(stdout, "flow: %s\n", strings.Join(report.Flow, " -> "))
+	writef(stdout, "flow: %s\n", strings.Join(report.Flow, " -> "))
 	if !report.CurrentRun.Present {
-		fmt.Fprintf(stdout, "current_run: none (%s)\n", report.CurrentRun.StatusPath)
+		writef(stdout, "current_run: none (%s)\n", report.CurrentRun.StatusPath)
 	} else {
-		fmt.Fprintf(stdout, "current_run: %s phase=%s step=%d/%d task_state=%s\n", report.CurrentRun.RunState, report.CurrentRun.CurrentPhase, report.CurrentRun.PhaseIndex, report.CurrentRun.TotalPhases, firstOrNone(report.CurrentRun.TaskState))
+		writef(stdout, "current_run: %s phase=%s step=%d/%d task_state=%s\n", report.CurrentRun.RunState, report.CurrentRun.CurrentPhase, report.CurrentRun.PhaseIndex, report.CurrentRun.TotalPhases, firstOrNone(report.CurrentRun.TaskState))
 	}
-	fmt.Fprintf(stdout, "worktree: %s\n", worktreeSummary(report.Worktree))
-	fmt.Fprintf(stdout, "backup: %s\n", report.Backup.Summary)
-	fmt.Fprintf(stdout, "backup_next: %s\n", report.Backup.NextPath)
+	writef(stdout, "worktree: %s\n", worktreeSummary(report.Worktree))
+	writef(stdout, "backup: %s\n", report.Backup.Summary)
+	writef(stdout, "backup_next: %s\n", report.Backup.NextPath)
 	if len(report.Acceptance.Commands) == 0 {
-		fmt.Fprintln(stdout, "acceptance: none")
+		writeln(stdout, "acceptance: none")
 	} else {
-		fmt.Fprintf(stdout, "acceptance: %s\n", strings.Join(report.Acceptance.Commands, " | "))
+		writef(stdout, "acceptance: %s\n", strings.Join(report.Acceptance.Commands, " | "))
 	}
 	if strings.TrimSpace(report.Acceptance.Heuristic) != "" {
-		fmt.Fprintf(stdout, "acceptance_reason: %s\n", report.Acceptance.Heuristic)
+		writef(stdout, "acceptance_reason: %s\n", report.Acceptance.Heuristic)
 	}
 	return 0
 }
@@ -167,18 +167,18 @@ func (a App) runRun(ctx context.Context, args []string, stdout, stderr io.Writer
 	}
 	requestText, source, err := loadRequest(fs.Args(), *requestFile)
 	if err != nil {
-		fmt.Fprintln(stderr, err)
+		writeln(stderr, err)
 		return 1
 	}
 	wd, _ := os.Getwd()
 	ws, err := workspace.Resolve(ctx, wd)
 	if err != nil {
-		fmt.Fprintln(stderr, err)
+		writeln(stderr, err)
 		return 1
 	}
 	cfg, cfgSource, err := config.LoadResolved(ws.Root)
 	if err != nil {
-		fmt.Fprintf(stderr, "config error (%s): %s\n", sourceLabel(cfgSource.Kind), err)
+		writef(stderr, "config error (%s): %s\n", sourceLabel(cfgSource.Kind), err)
 		return 1
 	}
 	if *providerOverride != "" {
@@ -195,13 +195,13 @@ func (a App) runRun(ctx context.Context, args []string, stdout, stderr io.Writer
 		WorktreeMode:  *worktreeMode,
 	})
 	if err != nil {
-		fmt.Fprintf(stderr, "run failed: %s\n", err)
-		fmt.Fprintln(stderr, "inspect the current state with: orxtr2 show status or orxtr2 show router --json")
+		writef(stderr, "run failed: %s\n", err)
+		writeln(stderr, "inspect the current state with: orxtr2 show status or orxtr2 show router --json")
 		return 1
 	}
-	fmt.Fprintf(stdout, "%s\n", result.SummaryMD)
+	writef(stdout, "%s\n", result.SummaryMD)
 	for _, warning := range result.Warnings {
-		fmt.Fprintf(stdout, "warning: %s\n", warning)
+		writef(stdout, "warning: %s\n", warning)
 	}
 	return exitCode(result.TaskState)
 }
@@ -210,7 +210,7 @@ func (a App) runShow(args []string, stdout, stderr io.Writer) int {
 	wd, _ := os.Getwd()
 	ws, err := workspace.Resolve(context.Background(), wd)
 	if err != nil {
-		fmt.Fprintln(stderr, err)
+		writeln(stderr, err)
 		return 1
 	}
 	l := layout.New(ws.Root)
@@ -230,12 +230,12 @@ func (a App) runShow(args []string, stdout, stderr io.Writer) int {
 	case "status":
 		status, err := readStatus(l.StatusPath)
 		if err != nil {
-			fmt.Fprintln(stderr, err)
+			writeln(stderr, err)
 			return 1
 		}
 		wt, err := readWorktree(l.WorktreePath)
 		if err != nil {
-			fmt.Fprintln(stderr, err)
+			writeln(stderr, err)
 			return 1
 		}
 		report := a.statusReport(context.Background(), ws, cfg, source, cfgErr, l, status, wt)
@@ -243,27 +243,27 @@ func (a App) runShow(args []string, stdout, stderr io.Writer) int {
 			return writeJSON(stdout, stderr, report)
 		}
 		if !report.CurrentRun.Present {
-			fmt.Fprintf(stdout, "no current run (%s)\n", report.CurrentRun.StatusPath)
+			writef(stdout, "no current run (%s)\n", report.CurrentRun.StatusPath)
 			return 0
 		}
-		fmt.Fprintf(stdout, "workspace_root: %s\n", report.WorkspaceRoot)
-		fmt.Fprintf(stdout, "invocation_cwd: %s\n", report.InvocationCWD)
-		fmt.Fprintf(stdout, "execution_root: %s\n", firstOrNone(report.ExecutionRoot))
-		fmt.Fprintf(stdout, "config_source: %s (%s)\n", sourceLabel(report.ConfigSource.Kind), firstOrNone(report.ConfigSource.Path))
+		writef(stdout, "workspace_root: %s\n", report.WorkspaceRoot)
+		writef(stdout, "invocation_cwd: %s\n", report.InvocationCWD)
+		writef(stdout, "execution_root: %s\n", firstOrNone(report.ExecutionRoot))
+		writef(stdout, "config_source: %s (%s)\n", sourceLabel(report.ConfigSource.Kind), firstOrNone(report.ConfigSource.Path))
 		if strings.TrimSpace(report.ConfigSource.Error) != "" {
-			fmt.Fprintf(stdout, "config_error: %s\n", report.ConfigSource.Error)
+			writef(stdout, "config_error: %s\n", report.ConfigSource.Error)
 		}
-		fmt.Fprintf(stdout, "state: %s\n", report.CurrentRun.RunState)
-		fmt.Fprintf(stdout, "task_state: %s\n", firstOrNone(report.CurrentRun.TaskState))
-		fmt.Fprintf(stdout, "phase: %s (%d/%d)\n", firstOrNone(report.CurrentRun.CurrentPhase), report.CurrentRun.PhaseIndex, report.CurrentRun.TotalPhases)
+		writef(stdout, "state: %s\n", report.CurrentRun.RunState)
+		writef(stdout, "task_state: %s\n", firstOrNone(report.CurrentRun.TaskState))
+		writef(stdout, "phase: %s (%d/%d)\n", firstOrNone(report.CurrentRun.CurrentPhase), report.CurrentRun.PhaseIndex, report.CurrentRun.TotalPhases)
 		if len(report.CurrentRun.PhaseRuns) > 0 {
-			fmt.Fprintf(stdout, "phase_runs: %s\n", formatPhaseRuns(report.CurrentRun.PhaseRuns))
+			writef(stdout, "phase_runs: %s\n", formatPhaseRuns(report.CurrentRun.PhaseRuns))
 		}
-		fmt.Fprintf(stdout, "worktree: %s\n", worktreeSummary(report.Worktree))
-		fmt.Fprintf(stdout, "backup: %s\n", report.Backup.Summary)
-		fmt.Fprintf(stdout, "backup_next: %s\n", report.Backup.NextPath)
-		fmt.Fprintf(stdout, "updated_at: %s\n", firstOrNone(report.CurrentRun.UpdatedAt))
-		fmt.Fprintf(stdout, "summary: %s\n", firstOrNone(report.CurrentRun.Summary))
+		writef(stdout, "worktree: %s\n", worktreeSummary(report.Worktree))
+		writef(stdout, "backup: %s\n", report.Backup.Summary)
+		writef(stdout, "backup_next: %s\n", report.Backup.NextPath)
+		writef(stdout, "updated_at: %s\n", firstOrNone(report.CurrentRun.UpdatedAt))
+		writef(stdout, "summary: %s\n", firstOrNone(report.CurrentRun.Summary))
 		return 0
 	case "detail":
 		return printCurrentFile(stdout, stderr, l.DetailPath, "no current run detail")
@@ -276,44 +276,44 @@ func (a App) runShow(args []string, stdout, stderr io.Writer) int {
 	case "router":
 		decision, err := readRouterDecision(l.LatestRouterPath)
 		if err != nil {
-			fmt.Fprintln(stderr, err)
+			writeln(stderr, err)
 			return 1
 		}
 		if decision == nil {
 			if *jsonOut {
 				return writeJSON(stdout, stderr, routerReport{Version: 1, Path: l.LatestRouterPath, Router: routerView{Present: false, Path: l.LatestRouterPath, Questions: []string{}}})
 			}
-			fmt.Fprintln(stdout, "no current router decision")
+			writeln(stdout, "no current router decision")
 			return 0
 		}
 		if *jsonOut {
 			return writeJSON(stdout, stderr, routerReport{Version: 1, Path: l.LatestRouterPath, Router: newRouterView(l.LatestRouterPath, decision)})
 		}
-		fmt.Fprintf(stdout, "decision: %s\n", decision.Decision)
-		fmt.Fprintf(stdout, "next_phase: %s\n", firstOrNone(decision.NextPhase))
-		fmt.Fprintf(stdout, "source: %s\n", firstOrNone(decision.Source))
-		fmt.Fprintf(stdout, "policy: %s\n", firstOrNone(routerPolicy(*decision)))
-		fmt.Fprintf(stdout, "reason: %s\n", firstOrNone(decision.Reason))
+		writef(stdout, "decision: %s\n", decision.Decision)
+		writef(stdout, "next_phase: %s\n", firstOrNone(decision.NextPhase))
+		writef(stdout, "source: %s\n", firstOrNone(decision.Source))
+		writef(stdout, "policy: %s\n", firstOrNone(routerPolicy(*decision)))
+		writef(stdout, "reason: %s\n", firstOrNone(decision.Reason))
 		if len(decision.Questions) > 0 {
-			fmt.Fprintf(stdout, "questions: %s\n", strings.Join(decision.Questions, " | "))
+			writef(stdout, "questions: %s\n", strings.Join(decision.Questions, " | "))
 		}
-		fmt.Fprintf(stdout, "path: %s\n", l.LatestRouterPath)
+		writef(stdout, "path: %s\n", l.LatestRouterPath)
 		return 0
 	case "phase":
 		rest := fs.Args()
 		if len(rest) < 1 {
-			fmt.Fprintln(stderr, "show phase <name>")
+			writeln(stderr, "show phase <name>")
 			return 1
 		}
 		matches, _ := filepath.Glob(filepath.Join(l.PhasesDir, "*-"+rest[0]))
 		if len(matches) == 0 {
-			fmt.Fprintf(stdout, "no current phase output for %s\n", rest[0])
+			writef(stdout, "no current phase output for %s\n", rest[0])
 			return 0
 		}
-		fmt.Fprintf(stdout, "latest phase output for %s: %s\n", rest[0], matches[len(matches)-1])
+		writef(stdout, "latest phase output for %s: %s\n", rest[0], matches[len(matches)-1])
 		return 0
 	default:
-		fmt.Fprintln(stderr, "show [status|detail|config|router|phase <name>] [--json]")
+		writeln(stderr, "show [status|detail|config|router|phase <name>] [--json]")
 		return 1
 	}
 }
@@ -464,10 +464,18 @@ func sameProvider(left, right string) bool {
 	return strings.TrimSpace(left) == strings.TrimSpace(right)
 }
 
+func writeln(w io.Writer, args ...any) {
+	_, _ = fmt.Fprintln(w, args...)
+}
+
+func writef(w io.Writer, format string, args ...any) {
+	_, _ = fmt.Fprintf(w, format, args...)
+}
+
 func printFile(stdout, stderr io.Writer, path string) int {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		fmt.Fprintln(stderr, err)
+		writeln(stderr, err)
 		return 1
 	}
 	_, _ = stdout.Write(data)
@@ -478,10 +486,10 @@ func printCurrentFile(stdout, stderr io.Writer, path string, missingMessage stri
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			fmt.Fprintln(stdout, missingMessage)
+			writeln(stdout, missingMessage)
 			return 0
 		}
-		fmt.Fprintln(stderr, err)
+		writeln(stderr, err)
 		return 1
 	}
 	_, _ = stdout.Write(data)
@@ -538,13 +546,6 @@ func phaseNames(phases []config.PhaseConfig) []string {
 		names = append(names, phase.Name)
 	}
 	return names
-}
-
-func choose[T any](cond bool, yes, no T) T {
-	if cond {
-		return yes
-	}
-	return no
 }
 
 func readStatus(path string) (*phase.Status, error) {
@@ -920,7 +921,7 @@ func readRouterDecision(path string) (*router.Decision, error) {
 func writeJSON(stdout, stderr io.Writer, value any) int {
 	data, err := json.MarshalIndent(value, "", "  ")
 	if err != nil {
-		fmt.Fprintln(stderr, err)
+		writeln(stderr, err)
 		return 1
 	}
 	data = append(data, '\n')

@@ -1,0 +1,40 @@
+name: Bug report
+description: Report a reproducible defect in orxtr2
+title: "[Bug]: "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug. Please include the release tag or commit SHA and the command you ran.
+  - type: input
+    id: version
+    attributes:
+      label: Release tag or commit
+      description: Paste the release version (for example `v0.1.0`) or `git rev-parse HEAD`
+    validations:
+      required: true
+  - type: dropdown
+    id: provider
+    attributes:
+      label: Provider
+      options:
+        - codex
+        - claude
+        - both
+        - not provider-specific
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Reproduction steps
+      description: Include the command, flags, and expected vs actual behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs or output
+      description: Redact prompts, credentials, and sensitive run artifacts before pasting.
