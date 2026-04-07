@@ -22,13 +22,37 @@ import (
 )
 
 type FinalResult struct {
-	TaskState  string            `json:"task_state"`
-	Verdict    string            `json:"verdict,omitempty"`
-	SummaryMD  string            `json:"summary_md"`
-	NextAction string            `json:"next_action"`
-	Questions  []string          `json:"questions"`
-	Warnings   []string          `json:"warnings"`
-	Artifacts  map[string]string `json:"artifacts,omitempty"`
+	TaskState        string            `json:"task_state"`
+	Verdict          string            `json:"verdict,omitempty"`
+	SummaryMD        string            `json:"summary_md"`
+	NextAction       string            `json:"next_action"`
+	Questions        []string          `json:"questions"`
+	Warnings         []string          `json:"warnings"`
+	Artifacts        map[string]string `json:"artifacts,omitempty"`
+	VerifiedCriteria []CriterionCheck  `json:"verified_criteria,omitempty"`
+	Issues           []ReviewIssue     `json:"issues,omitempty"`
+	AddressedIssues  []IssueResolution `json:"addressed_issues,omitempty"`
+}
+
+type CriterionCheck struct {
+	Criterion string `json:"criterion"`
+	Met       bool   `json:"met"`
+	Evidence  string `json:"evidence"`
+}
+
+type ReviewIssue struct {
+	ID          string `json:"id"`
+	Severity    string `json:"severity"`
+	File        string `json:"file"`
+	Line        int    `json:"line,omitempty"`
+	Excerpt     string `json:"excerpt"`
+	Description string `json:"description"`
+}
+
+type IssueResolution struct {
+	ID          string `json:"id"`
+	Resolution  string `json:"resolution"`
+	Description string `json:"description"`
 }
 
 type Status struct {
@@ -79,6 +103,11 @@ type RunOptions struct {
 type phaseExecution struct {
 	Config   config.PhaseConfig
 	Warnings []string
+}
+
+type priorReviewContext struct {
+	PhaseName string
+	Result    FinalResult
 }
 
 func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) {
@@ -194,9 +223,13 @@ func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) 
 		}
 		workingTreeSummary := ""
 		if len(status.CompletedPhases) > 0 {
-			workingTreeSummary = gitDiffStat(ctx, executionRoot)
+			workingTreeSummary = gitWorkingTreeContext(ctx, executionRoot, phaseCfg.Mode == "inspect")
 		}
-		prompt := buildPhasePrompt(detail, phaseCfg, status, activeLayout, workingTreeSummary)
+		latestReview, err := latestReviewContext(activeLayout, status)
+		if err != nil {
+			return FinalResult{}, r.failRun(activeLayout, &status, "retryable_error", err)
+		}
+		prompt := buildPhasePrompt(detail, phaseCfg, status, activeLayout, workingTreeSummary, latestReview)
 		if err := os.WriteFile(filepath.Join(phaseDir, "prompt.md"), []byte(prompt), 0o644); err != nil {
 			return FinalResult{}, r.failRun(activeLayout, &status, "retryable_error", err)
 		}
@@ -205,7 +238,8 @@ func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) 
 		if phaseCfg.TimeoutSeconds > 0 {
 			phaseCtx, cancelPhase = context.WithTimeout(ctx, time.Duration(phaseCfg.TimeoutSeconds)*time.Second)
 		}
-		result, artifactPaths, err := r.runPhase(phaseCtx, phaseCfg, executionRoot, phaseDir, prompt, opts.Config)
+		schemaJSON := finalSchemaForPhase(phaseCfg, len(detail.DoneWhen) > 0)
+		result, artifactPaths, err := r.runPhase(phaseCtx, phaseCfg, executionRoot, phaseDir, prompt, schemaJSON, opts.Config)
 		cancelPhase()
 		if err != nil {
 			if ctx.Err() != nil {
@@ -215,6 +249,9 @@ func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) 
 				return FinalResult{}, r.failRun(activeLayout, &status, "retryable_error", fmt.Errorf("phase %s timed out after %ds", phaseCfg.Name, phaseCfg.TimeoutSeconds))
 			}
 			return FinalResult{}, r.failRun(activeLayout, &status, "retryable_error", err)
+		}
+		if warnings := validatePhaseResult(phaseCfg, detail, &result, latestReview); len(warnings) > 0 {
+			status.Warnings = append(status.Warnings, warnings...)
 		}
 		resultPath := filepath.Join(phaseDir, "result.json")
 		if err := activeLayout.WriteJSON(resultPath, result); err != nil {
@@ -318,7 +355,7 @@ func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) 
 	return FinalResult{TaskState: "blocked", SummaryMD: status.Summary, NextAction: "none", Warnings: status.Warnings}, nil
 }
 
-func (r Runtime) runPhase(ctx context.Context, phaseCfg config.PhaseConfig, executionRoot, phaseDir, prompt string, cfg config.Config) (FinalResult, []string, error) {
+func (r Runtime) runPhase(ctx context.Context, phaseCfg config.PhaseConfig, executionRoot, phaseDir, prompt, schemaJSON string, cfg config.Config) (FinalResult, []string, error) {
 	if phaseCfg.Kind == "command" {
 		return runAcceptance(ctx, executionRoot, phaseDir, phaseCfg.OutputFile, cfg.Acceptance.Commands, cfg.Acceptance.Heuristic)
 	}
@@ -330,7 +367,7 @@ func (r Runtime) runPhase(ctx context.Context, phaseCfg config.PhaseConfig, exec
 		Prompt:          prompt,
 		WorkspaceRoot:   executionRoot,
 		OutputDir:       phaseDir,
-		SchemaJSON:      finalSchema,
+		SchemaJSON:      schemaJSON,
 		AllowOutsideGit: true,
 	})
 	if err != nil {
@@ -346,7 +383,7 @@ func (r Runtime) runPhase(ctx context.Context, phaseCfg config.PhaseConfig, exec
 				Prompt:          prompt,
 				WorkspaceRoot:   executionRoot,
 				OutputDir:       phaseDir,
-				SchemaJSON:      finalSchema,
+				SchemaJSON:      schemaJSON,
 				AllowOutsideGit: true,
 			})
 			if fallbackErr == nil {
@@ -523,7 +560,7 @@ func chooseAcceptance(cond bool, yes, no string) string {
 	return no
 }
 
-func buildPhasePrompt(detail request.Detail, phaseCfg config.PhaseConfig, status Status, paths layout.Layout, workingTreeSummary string) string {
+func buildPhasePrompt(detail request.Detail, phaseCfg config.PhaseConfig, status Status, paths layout.Layout, workingTreeSummary string, latestReview *priorReviewContext) string {
 	var sections []string
 	sections = append(sections, "# orxtr2 phase")
 	sections = append(sections, fmt.Sprintf("Current phase: %s", phaseCfg.Name))
@@ -553,6 +590,28 @@ func buildPhasePrompt(detail request.Detail, phaseCfg config.PhaseConfig, status
 	if strings.TrimSpace(workingTreeSummary) != "" {
 		sections = append(sections, "", "## Working tree changes", "```text", workingTreeSummary, "```")
 	}
+	if isVerificationPhaseName(phaseCfg.Name) && len(detail.DoneWhen) > 0 {
+		sections = append(sections, "", "## Verification contract",
+			"- Evaluate every Done when item individually.",
+			"- Return verified_criteria in the same order and with the exact criterion text from Done when.",
+			"- Each verified_criteria entry must include concrete evidence.",
+			"- Use verdict clean only when every criterion is met and every evidence field is non-empty.",
+			"- Use verdict partial when verification is inconclusive or evidence is insufficient.",
+		)
+		if isReviewPhaseName(phaseCfg.Name) {
+			sections = append(sections, "- If you find actionable issues, return verdict issues_found and populate issues with stable ids and concise descriptions.")
+		}
+	}
+	if isFixPhaseName(phaseCfg.Name) && latestReview != nil && len(latestReview.Result.Issues) > 0 {
+		sections = append(sections, "", "## Structured review issues",
+			fmt.Sprintf("Latest review phase: %s", latestReview.PhaseName),
+			fmt.Sprintf("Latest review verdict: %s", firstNonEmpty(latestReview.Result.Verdict, "none")),
+			"Address every issue id below and report the outcome in addressed_issues.",
+			"```json",
+			prettyJSON(latestReview.Result.Issues),
+			"```",
+		)
+	}
 	sections = append(sections, "")
 	sections = append(sections, fmt.Sprintf("Status path: %s", paths.StatusPath))
 	if len(status.CompletedPhases) > 0 {
@@ -570,9 +629,33 @@ func buildHandoff(detail request.Detail, phaseCfg config.PhaseConfig, result Fin
 		"",
 		"## Latest Phase",
 		fmt.Sprintf("%s: %s", phaseCfg.Name, result.SummaryMD),
-		"",
-		"## Generated Artifacts",
 	}
+	if strings.TrimSpace(result.Verdict) != "" {
+		lines = append(lines, fmt.Sprintf("- verdict: `%s`", result.Verdict))
+	}
+	if len(result.VerifiedCriteria) > 0 {
+		lines = append(lines, "", "## Verified Criteria")
+		for _, item := range result.VerifiedCriteria {
+			lines = append(lines, fmt.Sprintf("- %s | met=%t | evidence=%s", item.Criterion, item.Met, firstNonEmpty(strings.TrimSpace(item.Evidence), "none")))
+		}
+	}
+	if len(result.Issues) > 0 {
+		lines = append(lines, "", "## Structured Issues")
+		for _, issue := range result.Issues {
+			location := strings.TrimSpace(issue.File)
+			if issue.Line > 0 {
+				location = fmt.Sprintf("%s:%d", firstNonEmpty(location, "?"), issue.Line)
+			}
+			lines = append(lines, fmt.Sprintf("- %s [%s] %s (%s)", issue.ID, firstNonEmpty(issue.Severity, "unspecified"), issue.Description, firstNonEmpty(location, "location unknown")))
+		}
+	}
+	if len(result.AddressedIssues) > 0 {
+		lines = append(lines, "", "## Addressed Issues")
+		for _, issue := range result.AddressedIssues {
+			lines = append(lines, fmt.Sprintf("- %s -> %s: %s", issue.ID, firstNonEmpty(issue.Resolution, "unspecified"), issue.Description))
+		}
+	}
+	lines = append(lines, "", "## Generated Artifacts")
 	if len(artifacts) == 0 {
 		lines = append(lines, "- none")
 	} else {
@@ -582,6 +665,35 @@ func buildHandoff(detail request.Detail, phaseCfg config.PhaseConfig, result Fin
 	}
 	lines = append(lines, "", "## Next expectation", result.NextAction)
 	return strings.Join(lines, "\n") + "\n"
+}
+
+func prettyJSON(value any) string {
+	data, err := json.MarshalIndent(value, "", "  ")
+	if err != nil {
+		return "[]"
+	}
+	return string(data)
+}
+
+func latestReviewContext(paths layout.Layout, status Status) (*priorReviewContext, error) {
+	if len(status.CompletedPhases) == 0 {
+		return nil, nil
+	}
+	i := len(status.CompletedPhases) - 1
+	name := status.CompletedPhases[i]
+	if !isReviewPhaseName(name) {
+		return nil, nil
+	}
+	resultPath := filepath.Join(paths.PhaseDir(i+1, name), "result.json")
+	data, err := os.ReadFile(resultPath)
+	if err != nil {
+		return nil, err
+	}
+	var result FinalResult
+	if err := json.Unmarshal(data, &result); err != nil {
+		return nil, err
+	}
+	return &priorReviewContext{PhaseName: name, Result: result}, nil
 }
 
 func materializeArtifacts(phaseDir, outputFile, fallbackBody string, artifacts map[string]string) ([]string, error) {
@@ -708,6 +820,163 @@ func gitDiffStat(ctx context.Context, executionRoot string) string {
 	return strings.TrimSpace(string(out))
 }
 
+const inspectDiffBudgetBytes = 24 * 1024
+
+func gitWorkingTreeContext(ctx context.Context, executionRoot string, includeDiff bool) string {
+	stat := gitDiffStat(ctx, executionRoot)
+	if !includeDiff {
+		return stat
+	}
+	diff := gitBoundedDiff(ctx, executionRoot, inspectDiffBudgetBytes)
+	switch {
+	case strings.TrimSpace(stat) == "" && strings.TrimSpace(diff) == "":
+		return ""
+	case strings.TrimSpace(stat) == "":
+		return diff
+	case strings.TrimSpace(diff) == "":
+		return stat
+	default:
+		return strings.TrimSpace("== diff --stat ==\n" + stat + "\n\n== bounded diff ==\n" + diff)
+	}
+}
+
+func gitBoundedDiff(ctx context.Context, executionRoot string, budget int) string {
+	files := gitChangedFiles(ctx, executionRoot)
+	if len(files) == 0 || budget <= 0 {
+		return ""
+	}
+	var included []string
+	var omitted []string
+	used := 0
+	for _, file := range files {
+		chunk := strings.TrimSpace(gitDiffForFile(ctx, executionRoot, file))
+		if chunk == "" {
+			continue
+		}
+		chunkSize := len(chunk)
+		if chunkSize <= budget-used {
+			included = append(included, chunk)
+			used += chunkSize
+		} else {
+			omitted = append(omitted, file)
+		}
+	}
+	if len(included) == 0 && len(omitted) == 0 {
+		return ""
+	}
+	var parts []string
+	if len(included) > 0 {
+		parts = append(parts, strings.Join(included, "\n\n"))
+	}
+	if len(omitted) > 0 {
+		parts = append(parts, "omitted files: "+strings.Join(omitted, ", "))
+	}
+	return strings.TrimSpace(strings.Join(parts, "\n\n"))
+}
+
+func gitChangedFiles(ctx context.Context, executionRoot string) []string {
+	cmd := exec.CommandContext(ctx, "git", "diff", "--name-only", "--no-ext-diff", "--minimal")
+	cmd.Dir = executionRoot
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return nil
+	}
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	var files []string
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		files = append(files, line)
+	}
+	return files
+}
+
+func gitDiffForFile(ctx context.Context, executionRoot, file string) string {
+	cmd := exec.CommandContext(ctx, "git", "diff", "--no-ext-diff", "--minimal", "--", file)
+	cmd.Dir = executionRoot
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return ""
+	}
+	return string(out)
+}
+
+func validatePhaseResult(phaseCfg config.PhaseConfig, detail request.Detail, result *FinalResult, latestReview *priorReviewContext) []string {
+	if result.TaskState != "done" {
+		return nil
+	}
+	var warnings []string
+	downgradeToPartial := func(msg string) {
+		warnings = append(warnings, msg)
+		if strings.TrimSpace(result.Verdict) == "clean" {
+			result.Verdict = "partial"
+			warnings = append(warnings, fmt.Sprintf("phase %s verdict downgraded from clean to partial", phaseCfg.Name))
+		}
+	}
+	if isVerificationPhaseName(phaseCfg.Name) && len(detail.DoneWhen) > 0 {
+		if len(result.VerifiedCriteria) != len(detail.DoneWhen) {
+			downgradeToPartial(fmt.Sprintf("phase %s returned %d verified_criteria but %d done_when items exist", phaseCfg.Name, len(result.VerifiedCriteria), len(detail.DoneWhen)))
+		} else {
+			for i, criterion := range detail.DoneWhen {
+				item := result.VerifiedCriteria[i]
+				if strings.TrimSpace(item.Criterion) != strings.TrimSpace(criterion) {
+					downgradeToPartial(fmt.Sprintf("phase %s verified_criteria[%d] text mismatch: got %q, want %q", phaseCfg.Name, i, strings.TrimSpace(item.Criterion), strings.TrimSpace(criterion)))
+				}
+				if strings.TrimSpace(result.Verdict) == "clean" {
+					if !item.Met {
+						downgradeToPartial(fmt.Sprintf("phase %s cannot return clean when criterion %q is unmet", phaseCfg.Name, item.Criterion))
+					}
+					if strings.TrimSpace(item.Evidence) == "" {
+						downgradeToPartial(fmt.Sprintf("phase %s cannot return clean without evidence for criterion %q", phaseCfg.Name, item.Criterion))
+					}
+				}
+			}
+		}
+	}
+	if isReviewPhaseName(phaseCfg.Name) && strings.TrimSpace(result.Verdict) == "issues_found" {
+		if len(result.Issues) == 0 {
+			warnings = append(warnings, fmt.Sprintf("phase %s returned issues_found but no structured issues", phaseCfg.Name))
+		} else {
+			seen := map[string]struct{}{}
+			for _, issue := range result.Issues {
+				if strings.TrimSpace(issue.ID) == "" || strings.TrimSpace(issue.Description) == "" || strings.TrimSpace(issue.Severity) == "" {
+					warnings = append(warnings, fmt.Sprintf("phase %s returned an incomplete structured issue", phaseCfg.Name))
+				}
+				if _, ok := seen[issue.ID]; ok {
+					warnings = append(warnings, fmt.Sprintf("phase %s returned duplicate issue id %q", phaseCfg.Name, issue.ID))
+				}
+				seen[issue.ID] = struct{}{}
+			}
+		}
+	}
+	if isFixPhaseName(phaseCfg.Name) && latestReview != nil && len(latestReview.Result.Issues) > 0 {
+		addressed := map[string]IssueResolution{}
+		for _, issue := range result.AddressedIssues {
+			addressed[issue.ID] = issue
+		}
+		for _, issue := range latestReview.Result.Issues {
+			if _, ok := addressed[issue.ID]; !ok {
+				warnings = append(warnings, fmt.Sprintf("phase %s did not address upstream review issue %q", phaseCfg.Name, issue.ID))
+			}
+		}
+	}
+	return warnings
+}
+
+func isVerificationPhaseName(name string) bool {
+	return name == "check" || isReviewPhaseName(name)
+}
+
+func isReviewPhaseName(name string) bool {
+	return strings.HasPrefix(name, "review")
+}
+
+func isFixPhaseName(name string) bool {
+	return strings.HasPrefix(name, "fix")
+}
+
 func resolveExecutionDir(root, relative string) string {
 	if strings.TrimSpace(relative) == "" {
 		return root
@@ -741,4 +1010,75 @@ func questionsForFinal(decision router.Decision, result FinalResult) []string {
 	return nil
 }
 
-const finalSchema = `{"type":"object","additionalProperties":false,"properties":{"task_state":{"type":"string","enum":["done","needs_input","blocked","retryable_error"]},"verdict":{"type":"string","enum":["","clean","issues_found","partial"]},"summary_md":{"type":"string"},"next_action":{"type":"string"},"questions":{"type":"array","items":{"type":"string"}},"warnings":{"type":"array","items":{"type":"string"}},"artifacts":{"type":"object","additionalProperties":{"type":"string"}}},"required":["task_state","verdict","summary_md","next_action","questions","warnings"]}`
+func finalSchemaForPhase(phaseCfg config.PhaseConfig, hasDoneWhen bool) string {
+	properties := map[string]any{
+		"task_state":  map[string]any{"type": "string", "enum": []string{"done", "needs_input", "blocked", "retryable_error"}},
+		"verdict":     map[string]any{"type": "string", "enum": []string{"", "clean", "issues_found", "partial"}},
+		"summary_md":  map[string]any{"type": "string"},
+		"next_action": map[string]any{"type": "string"},
+		"questions":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+		"warnings":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+		"artifacts":   map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}},
+	}
+	required := []string{"task_state", "verdict", "summary_md", "next_action", "questions", "warnings"}
+	if isVerificationPhaseName(phaseCfg.Name) && hasDoneWhen {
+		properties["verified_criteria"] = map[string]any{
+			"type": "array",
+			"items": map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"properties": map[string]any{
+					"criterion": map[string]any{"type": "string"},
+					"met":       map[string]any{"type": "boolean"},
+					"evidence":  map[string]any{"type": "string"},
+				},
+				"required": []string{"criterion", "met", "evidence"},
+			},
+		}
+		required = append(required, "verified_criteria")
+	}
+	if isReviewPhaseName(phaseCfg.Name) {
+		properties["issues"] = map[string]any{
+			"type": "array",
+			"items": map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"properties": map[string]any{
+					"id":          map[string]any{"type": "string"},
+					"severity":    map[string]any{"type": "string"},
+					"file":        map[string]any{"type": "string"},
+					"line":        map[string]any{"type": "integer"},
+					"excerpt":     map[string]any{"type": "string"},
+					"description": map[string]any{"type": "string"},
+				},
+				"required": []string{"id", "severity", "file", "excerpt", "description"},
+			},
+		}
+	}
+	if isFixPhaseName(phaseCfg.Name) {
+		properties["addressed_issues"] = map[string]any{
+			"type": "array",
+			"items": map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"properties": map[string]any{
+					"id":          map[string]any{"type": "string"},
+					"resolution":  map[string]any{"type": "string"},
+					"description": map[string]any{"type": "string"},
+				},
+				"required": []string{"id", "resolution", "description"},
+			},
+		}
+	}
+	schema := map[string]any{
+		"type":                 "object",
+		"additionalProperties": false,
+		"properties":           properties,
+		"required":             required,
+	}
+	data, err := json.Marshal(schema)
+	if err != nil {
+		panic(err)
+	}
+	return string(data)
+}

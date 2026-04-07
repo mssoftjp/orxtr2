@@ -64,6 +64,8 @@ Deterministic routing rules:
 - normal path: `plan -> implement -> check -> review -> fix -> acceptance`
 - `check` or `review` with retryable insufficiency routes to `fix`
 - `review` with `clean` skips `fix` when a later non-fix phase is available
+- `fix` reruns the nearest earlier `review*` while that review still has budget
+- a final `review` pass with `issues_found` blocks instead of chaining into another unchecked acceptance path
 - acceptance failure retries from `implement` while its run budget remains
 
 The router model is reserved for exception handling when the deterministic policy is not enough.
@@ -151,6 +153,8 @@ Each workspace allows one active `orxtr2 run` at a time. Use a separate clone if
 
 Managed worktrees are retained after a run for inspection, then cleaned up at the start of the next run before reuse. If worktrees are disabled or unavailable, `orxtr2` falls back to in-place execution and records the reason in `.orxtr2/current/worktree.json`.
 
+For `check`, `review`, and `fix`, each phase `result.json` may also contain structured verification data such as `verified_criteria`, `issues`, and `addressed_issues`. These are internal runtime artifacts; the documented CLI JSON surfaces remain unchanged.
+
 ## Request Handling And Observability
 
 Request normalization accepts either structured Markdown sections or plain-text labels such as:
@@ -168,6 +172,8 @@ Stable JSON surfaces:
 - `show status --json` always includes `version`, `config_source`, `current_run`, `worktree`, and `backup`
 - `show router --json` always includes `version`, `path`, and `router.present`, plus routing details when a decision exists
 - `current_run.run_state` may be `running`, `interrupted`, or `finished`
+
+Inspect phases receive `git diff --stat`, and `check` / `review` also receive a bounded code diff so review decisions are based on concrete changes rather than summary-only context.
 
 ## Acceptance Defaults
 

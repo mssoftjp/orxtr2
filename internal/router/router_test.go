@@ -14,7 +14,7 @@ func TestDeterministicFollowsSixPhaseCatalog(t *testing.T) {
 		"implement": "check",
 		"check":     "review",
 		"review":    "fix",
-		"fix":       "acceptance",
+		"fix":       "review",
 	}
 	for last, want := range cases {
 		decision, ok := Deterministic(last, "done", "", phases, runs)
@@ -87,6 +87,30 @@ func TestDeterministicReviewVerdictControlsFixRouting(t *testing.T) {
 	}
 }
 
+func TestDeterministicReviewIssuesBlockOnFinalAllowedPass(t *testing.T) {
+	phases := config.Default("/repo").Phases
+	decision, ok := Deterministic("review", "done", "issues_found", phases, map[string]int{"review": 2})
+	if !ok || decision.Decision != "blocked" || decision.ReasonCode != "review_final_pass_blocked" {
+		t.Fatalf("final review issues = %+v ok=%v", decision, ok)
+	}
+}
+
+func TestDeterministicReviewPartialRoutesToFix(t *testing.T) {
+	phases := config.Default("/repo").Phases
+	decision, ok := Deterministic("review", "done", "partial", phases, map[string]int{"review": 1})
+	if !ok || decision.Decision != "continue" || decision.NextPhase != "fix" || decision.ReasonCode != "review_partial_to_fix" {
+		t.Fatalf("review partial = %+v ok=%v", decision, ok)
+	}
+}
+
+func TestDeterministicReviewPartialBlocksOnFinalAllowedPass(t *testing.T) {
+	phases := config.Default("/repo").Phases
+	decision, ok := Deterministic("review", "done", "partial", phases, map[string]int{"review": 2})
+	if !ok || decision.Decision != "blocked" || decision.ReasonCode != "review_partial_blocked" {
+		t.Fatalf("final review partial = %+v ok=%v", decision, ok)
+	}
+}
+
 func TestDeterministicCheckVerdictDoesNotChangeCatalogFlow(t *testing.T) {
 	phases := config.Default("/repo").Phases
 	for _, verdict := range []string{"clean", "issues_found", "partial", ""} {
@@ -100,12 +124,43 @@ func TestDeterministicCheckVerdictDoesNotChangeCatalogFlow(t *testing.T) {
 func TestDeterministicReviewIssuesBlocksWithoutLaterFix(t *testing.T) {
 	phases := []config.PhaseConfig{
 		{Name: "plan", Kind: "agent", Mode: "inspect", MaxRuns: 1},
-		{Name: "review", Kind: "agent", Mode: "inspect", MaxRuns: 1},
+		{Name: "review", Kind: "agent", Mode: "inspect", MaxRuns: 2},
 		{Name: "acceptance", Kind: "command", Mode: "command", MaxRuns: 1},
 	}
-	decision, ok := Deterministic("review", "done", "issues_found", phases, map[string]int{})
+	decision, ok := Deterministic("review", "done", "issues_found", phases, map[string]int{"review": 1})
 	if !ok || decision.Decision != "blocked" || decision.ReasonCode != "review_fix_missing" {
 		t.Fatalf("review without fix = %+v ok=%v", decision, ok)
+	}
+}
+
+func TestDeterministicFixReturnsToReviewWhenBudgetRemains(t *testing.T) {
+	phases := config.Default("/repo").Phases
+	decision, ok := Deterministic("fix", "done", "", phases, map[string]int{"review": 1, "fix": 1})
+	if !ok || decision.Decision != "continue" || decision.NextPhase != "review" || decision.ReasonCode != "fix_to_review" {
+		t.Fatalf("fix decision = %+v ok=%v", decision, ok)
+	}
+}
+
+func TestDeterministicFixContinuesToAcceptanceWhenReviewBudgetIsExhausted(t *testing.T) {
+	phases := config.Default("/repo").Phases
+	decision, ok := Deterministic("fix", "done", "", phases, map[string]int{"review": 2, "fix": 1})
+	if !ok || decision.Decision != "continue" || decision.NextPhase != "acceptance" || decision.ReasonCode != "catalog_next_phase" {
+		t.Fatalf("fix exhausted review decision = %+v ok=%v", decision, ok)
+	}
+}
+
+func TestDeterministicFixDoesNotJumpToOlderReviewWhenNearestReviewIsExhausted(t *testing.T) {
+	phases := []config.PhaseConfig{
+		{Name: "plan", Kind: "agent", Mode: "inspect", MaxRuns: 1},
+		{Name: "review", Kind: "agent", Mode: "inspect", MaxRuns: 2},
+		{Name: "fix", Kind: "agent", Mode: "mutate", MaxRuns: 2},
+		{Name: "review2", Kind: "agent", Mode: "inspect", MaxRuns: 2},
+		{Name: "fix2", Kind: "agent", Mode: "mutate", MaxRuns: 2},
+		{Name: "acceptance", Kind: "command", Mode: "command", MaxRuns: 1},
+	}
+	decision, ok := Deterministic("fix2", "done", "", phases, map[string]int{"review": 1, "review2": 2, "fix2": 1})
+	if !ok || decision.Decision != "continue" || decision.NextPhase != "acceptance" || decision.ReasonCode != "catalog_next_phase" {
+		t.Fatalf("fix2 decision = %+v ok=%v", decision, ok)
 	}
 }
 

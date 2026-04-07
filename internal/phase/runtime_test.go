@@ -34,7 +34,7 @@ func (f *fakeBroker) Run(_ context.Context, call model.Call) (json.RawMessage, e
 	if strings.Contains(call.SchemaJSON, `"done_when"`) {
 		f.compilerCalls++
 		f.compilerRoots = append(f.compilerRoots, call.WorkspaceRoot)
-		return json.RawMessage(`{"goal":"fallback goal","tasks":["task"],"done_when":["done"],"notes":[]}`), nil
+		return json.RawMessage(`{"goal":"fallback goal","tasks":["task"],"done_when":["tests pass"],"notes":[]}`), nil
 	}
 	if strings.Contains(call.SchemaJSON, `"decision"`) {
 		f.routerCalls++
@@ -62,9 +62,9 @@ func (f *fakeBroker) Run(_ context.Context, call model.Call) (json.RawMessage, e
 	case 2:
 		return json.RawMessage(`{"task_state":"done","summary_md":"implement done","next_action":"check","questions":[],"warnings":[],"artifacts":{"implement.md":"# implement\n"}}`), nil
 	case 3:
-		return json.RawMessage(`{"task_state":"done","summary_md":"check done","next_action":"review","questions":[],"warnings":[],"artifacts":{"check.md":"# check\n"}}`), nil
+		return json.RawMessage(`{"task_state":"done","verdict":"clean","summary_md":"check done","next_action":"review","questions":[],"warnings":[],"verified_criteria":[{"criterion":"tests pass","met":true,"evidence":"verified in check"}],"artifacts":{"check.md":"# check\n"}}`), nil
 	case 4:
-		return json.RawMessage(`{"task_state":"done","summary_md":"review done","next_action":"fix","questions":[],"warnings":[],"artifacts":{"review.md":"# review\n"}}`), nil
+		return json.RawMessage(`{"task_state":"done","verdict":"clean","summary_md":"review done","next_action":"acceptance","questions":[],"warnings":[],"verified_criteria":[{"criterion":"tests pass","met":true,"evidence":"verified in review"}],"artifacts":{"review.md":"# review\n"}}`), nil
 	case 5:
 		return json.RawMessage(`{"task_state":"done","summary_md":"fix done","next_action":"acceptance","questions":[],"warnings":[],"artifacts":{"fix.md":"# fix\n"}}`), nil
 	default:
@@ -109,7 +109,7 @@ func TestRuntimeRunWritesCurrentLayout(t *testing.T) {
 		filepath.Join(root, ".orxtr2", "current", "phases", "01-plan", "plan.md"),
 		filepath.Join(root, ".orxtr2", "current", "phases", "02-implement", "implement.md"),
 		filepath.Join(root, ".orxtr2", "current", "phases", "04-review", "review.md"),
-		filepath.Join(root, ".orxtr2", "current", "phases", "06-acceptance", "acceptance.md"),
+		filepath.Join(root, ".orxtr2", "current", "phases", "05-acceptance", "acceptance.md"),
 		filepath.Join(root, ".orxtr2", "current", "router", "latest.json"),
 	} {
 		if _, err := os.Stat(path); err != nil {
@@ -438,7 +438,7 @@ func TestRuntimeRunRetriesFromImplementAfterAcceptanceFailure(t *testing.T) {
 	if broker.routerCalls == 0 {
 		t.Fatal("expected router call after acceptance failure")
 	}
-	data, err := os.ReadFile(filepath.Join(root, ".orxtr2", "current", "router", "06.json"))
+	data, err := os.ReadFile(filepath.Join(root, ".orxtr2", "current", "router", "05.json"))
 	if err != nil {
 		t.Fatalf("ReadFile(router): %v", err)
 	}
@@ -464,6 +464,57 @@ func TestRuntimeRunRetriesFromImplementAfterAcceptanceFailure(t *testing.T) {
 	}
 	if len(status.Warnings) == 0 || !strings.Contains(strings.Join(status.Warnings, " "), "acceptance artifact") {
 		t.Fatalf("warnings = %#v", status.Warnings)
+	}
+}
+
+func TestRuntimeRunReReviewsAfterFixBeforeAcceptance(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "go.mod"), "module example.com/test\n\ngo 1.26.0\n")
+	writeFile(t, filepath.Join(root, "main.go"), "package main\nfunc main() {}\n")
+	cfg := config.Default(root)
+	cfg.Acceptance.Commands = []string{"test -f fixed.txt"}
+	rt := Runtime{Broker: &reReviewBroker{}}
+	result, err := rt.Run(context.Background(), RunOptions{
+		Request:       "## Goal\nImplement\n\n## Tasks\n- fix review issues\n\n## Done When\n- fixed.txt exists\n",
+		RequestSource: "inline",
+		Config:        cfg,
+		Workspace: workspace.Info{
+			Root:          root,
+			InvocationCWD: root,
+		},
+		Layout:       layout.New(root),
+		ProviderHint: "codex",
+		WorktreeMode: "off",
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if result.TaskState != "done" {
+		t.Fatalf("task state = %q", result.TaskState)
+	}
+	for _, path := range []string{
+		filepath.Join(root, ".orxtr2", "current", "phases", "04-review", "review.md"),
+		filepath.Join(root, ".orxtr2", "current", "phases", "05-fix", "fix.md"),
+		filepath.Join(root, ".orxtr2", "current", "phases", "06-review", "review.md"),
+		filepath.Join(root, ".orxtr2", "current", "phases", "07-acceptance", "acceptance.md"),
+	} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("missing %s: %v", path, err)
+		}
+	}
+	routerData, err := os.ReadFile(filepath.Join(root, ".orxtr2", "current", "router", "05.json"))
+	if err != nil {
+		t.Fatalf("ReadFile(router): %v", err)
+	}
+	var decision struct {
+		NextPhase  string `json:"next_phase"`
+		ReasonCode string `json:"reason_code"`
+	}
+	if err := json.Unmarshal(routerData, &decision); err != nil {
+		t.Fatalf("Unmarshal(router): %v", err)
+	}
+	if decision.NextPhase != "review" || decision.ReasonCode != "fix_to_review" {
+		t.Fatalf("router decision = %+v", decision)
 	}
 }
 
@@ -549,7 +600,7 @@ func TestRunPhaseMaterializesRequiredOutputFile(t *testing.T) {
 		Model:      "gpt-5.4",
 		Effort:     "medium",
 		OutputFile: "review.md",
-	}, root, phaseDir, "prompt", cfg)
+	}, root, phaseDir, "prompt", finalSchemaForPhase(config.PhaseConfig{Name: "review"}, false), cfg)
 	if err != nil {
 		t.Fatalf("runPhase: %v", err)
 	}
@@ -574,7 +625,7 @@ func TestBuildPhasePromptSkipsHandoffOnFirstPhase(t *testing.T) {
 		Purpose:      "Shape the approach",
 		Instructions: "Plan the work",
 		OutputFile:   "plan.md",
-	}, Status{}, layout.New("/repo"), "")
+	}, Status{}, layout.New("/repo"), "", nil)
 	if strings.Contains(prompt, "Handoff path:") {
 		t.Fatalf("prompt should not mention handoff on first phase:\n%s", prompt)
 	}
@@ -592,7 +643,7 @@ func TestBuildPhasePromptIncludesStructuredDetailAndDiff(t *testing.T) {
 		Purpose:      "Review the result",
 		Instructions: "Review the change",
 		OutputFile:   "review.md",
-	}, Status{CompletedPhases: []string{"plan"}}, layout.New("/repo"), "main.go | 2 ++")
+	}, Status{CompletedPhases: []string{"plan"}}, layout.New("/repo"), "main.go | 2 ++", nil)
 	for _, want := range []string{
 		"## Goal",
 		"Ship the fix",
@@ -606,6 +657,8 @@ func TestBuildPhasePromptIncludesStructuredDetailAndDiff(t *testing.T) {
 		"please fix it",
 		"## Working tree changes",
 		"main.go | 2 ++",
+		"## Verification contract",
+		"Return verified_criteria in the same order",
 		"Handoff path:",
 	} {
 		if !strings.Contains(prompt, want) {
@@ -614,14 +667,60 @@ func TestBuildPhasePromptIncludesStructuredDetailAndDiff(t *testing.T) {
 	}
 }
 
-func TestFinalSchemaRequiresVerdictAndAllowsEmptyString(t *testing.T) {
+func TestBuildPhasePromptIncludesStructuredReviewIssuesForFix(t *testing.T) {
+	prompt := buildPhasePrompt(request.Detail{
+		Goal:       "Ship the fix",
+		DoneWhen:   []string{"tests pass"},
+		RawRequest: "please fix it",
+	}, config.PhaseConfig{
+		Name:         "fix",
+		Purpose:      "Address review findings",
+		Instructions: "Fix the change",
+		OutputFile:   "fix.md",
+	}, Status{CompletedPhases: []string{"plan", "review"}}, layout.New("/repo"), "main.go | 2 ++", &priorReviewContext{
+		PhaseName: "review",
+		Result: FinalResult{
+			Verdict: "issues_found",
+			Issues: []ReviewIssue{{
+				ID:          "R1",
+				Severity:    "must_fix",
+				File:        "main.go",
+				Line:        12,
+				Excerpt:     "bad branch",
+				Description: "Handle the failing branch.",
+			}},
+		},
+	})
 	for _, want := range []string{
-		`"required":["task_state","verdict","summary_md","next_action","questions","warnings"]`,
-		`"verdict":{"type":"string","enum":["","clean","issues_found","partial"]}`,
+		"## Structured review issues",
+		"Latest review phase: review",
+		"Address every issue id below",
+		`"id": "R1"`,
 	} {
-		if !strings.Contains(finalSchema, want) {
-			t.Fatalf("finalSchema missing %q", want)
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("prompt missing %q:\n%s", want, prompt)
 		}
+	}
+}
+
+func TestFinalSchemaForPhaseAddsStructuredVerificationFields(t *testing.T) {
+	checkSchema := finalSchemaForPhase(config.PhaseConfig{Name: "check"}, true)
+	for _, want := range []string{
+		`"verified_criteria"`,
+		`"required":["task_state","verdict","summary_md","next_action","questions","warnings","verified_criteria"]`,
+		`"verdict":{"enum":["","clean","issues_found","partial"],"type":"string"}`,
+	} {
+		if !strings.Contains(checkSchema, want) {
+			t.Fatalf("check schema missing %q: %s", want, checkSchema)
+		}
+	}
+	reviewSchema := finalSchemaForPhase(config.PhaseConfig{Name: "review"}, true)
+	if !strings.Contains(reviewSchema, `"issues"`) {
+		t.Fatalf("review schema missing issues: %s", reviewSchema)
+	}
+	fixSchema := finalSchemaForPhase(config.PhaseConfig{Name: "fix"}, false)
+	if !strings.Contains(fixSchema, `"addressed_issues"`) {
+		t.Fatalf("fix schema missing addressed_issues: %s", fixSchema)
 	}
 }
 
@@ -631,6 +730,70 @@ func TestGitDiffStatReturnsWorkingTreeSummary(t *testing.T) {
 	diff := gitDiffStat(context.Background(), root)
 	if diff == "" || !strings.Contains(diff, "main.go") {
 		t.Fatalf("diff = %q", diff)
+	}
+}
+
+func TestGitBoundedDiffPreservesFileBoundariesAndListsOmittedFiles(t *testing.T) {
+	root := initGitRepo(t)
+	writeFile(t, filepath.Join(root, "main.go"), "package main\n\nfunc main() {\n\tprintln(\"changed\")\n\tprintln(\"again\")\n}\n")
+	writeFile(t, filepath.Join(root, "main_test.go"), "package main\n\nimport \"testing\"\n\nfunc TestOK(t *testing.T) {\n\tt.Log(\"changed\")\n\tt.Log(\"again\")\n}\n")
+	diff := gitBoundedDiff(context.Background(), root, 4096)
+	if !strings.Contains(diff, "diff --git a/main.go b/main.go") {
+		t.Fatalf("diff missing first file:\n%s", diff)
+	}
+	if !strings.Contains(diff, "diff --git a/main_test.go b/main_test.go") {
+		t.Fatalf("diff missing second file:\n%s", diff)
+	}
+	small := gitBoundedDiff(context.Background(), root, 220)
+	if !strings.Contains(small, "diff --git a/main.go b/main.go") {
+		t.Fatalf("small budget diff missing first file:\n%s", small)
+	}
+	if !strings.Contains(small, "omitted files:") || !strings.Contains(small, "main_test.go") {
+		t.Fatalf("small budget diff missing omitted note:\n%s", small)
+	}
+}
+
+func TestGitBoundedDiffTruncatesSingleLargeFile(t *testing.T) {
+	root := initGitRepo(t)
+	writeFile(t, filepath.Join(root, "main.go"), "package main\n\nfunc main() {\n\tprintln(\"changed\")\n\tprintln(\"again\")\n}\n")
+	diff := gitBoundedDiff(context.Background(), root, 50)
+	if strings.Contains(diff, "... (truncated)") {
+		t.Fatalf("diff should preserve file boundaries:\n%s", diff)
+	}
+	if !strings.Contains(diff, "omitted files: main.go") {
+		t.Fatalf("expected omitted file note:\n%s", diff)
+	}
+}
+
+func TestLatestReviewContextOnlyUsesImmediatelyPreviousReview(t *testing.T) {
+	root := t.TempDir()
+	paths := layout.New(root)
+	if err := paths.EnsureRunDirs(); err != nil {
+		t.Fatalf("EnsureRunDirs: %v", err)
+	}
+	reviewDir := paths.PhaseDir(2, "review")
+	if err := os.MkdirAll(reviewDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll(reviewDir): %v", err)
+	}
+	if err := paths.WriteJSON(filepath.Join(reviewDir, "result.json"), FinalResult{
+		TaskState: "done",
+		Verdict:   "issues_found",
+		Issues: []ReviewIssue{{
+			ID:          "R1",
+			Severity:    "must_fix",
+			File:        "main.go",
+			Excerpt:     "bad code",
+			Description: "fix it",
+		}},
+	}); err != nil {
+		t.Fatalf("WriteJSON(result): %v", err)
+	}
+	ctx, err := latestReviewContext(paths, Status{CompletedPhases: []string{"plan", "review", "check"}})
+	if err != nil {
+		t.Fatalf("latestReviewContext: %v", err)
+	}
+	if ctx != nil {
+		t.Fatalf("latestReviewContext = %+v, want nil when previous phase is not review", ctx)
 	}
 }
 
@@ -724,6 +887,142 @@ func TestRunAcceptanceHonorsContextTimeout(t *testing.T) {
 	}
 	if result.TaskState != "" || result.SummaryMD != "" || result.NextAction != "" || len(result.Questions) != 0 || len(result.Warnings) != 0 || len(result.Artifacts) != 0 || result.Verdict != "" {
 		t.Fatalf("result = %+v, want zero value", result)
+	}
+}
+
+func TestValidatePhaseResultDowngradesCleanWithoutEvidence(t *testing.T) {
+	result := FinalResult{
+		TaskState: "done",
+		Verdict:   "clean",
+		VerifiedCriteria: []CriterionCheck{{
+			Criterion: "tests pass",
+			Met:       true,
+		}},
+	}
+	warnings := validatePhaseResult(config.PhaseConfig{Name: "review"}, request.Detail{
+		DoneWhen: []string{"tests pass"},
+	}, &result, nil)
+	if len(warnings) == 0 {
+		t.Fatal("expected warnings")
+	}
+	if result.Verdict != "partial" {
+		t.Fatalf("verdict = %q, want partial", result.Verdict)
+	}
+	found := false
+	for _, w := range warnings {
+		if strings.Contains(w, "cannot return clean without evidence") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("warnings missing evidence complaint: %v", warnings)
+	}
+}
+
+func TestValidatePhaseResultDowngradesCleanOnCriterionMismatch(t *testing.T) {
+	result := FinalResult{
+		TaskState: "done",
+		Verdict:   "clean",
+		VerifiedCriteria: []CriterionCheck{{
+			Criterion: "wrong criterion",
+			Met:       true,
+			Evidence:  "looked okay",
+		}},
+	}
+	warnings := validatePhaseResult(config.PhaseConfig{Name: "review"}, request.Detail{
+		DoneWhen: []string{"tests pass"},
+	}, &result, nil)
+	if result.Verdict != "partial" {
+		t.Fatalf("verdict = %q, want partial", result.Verdict)
+	}
+	found := false
+	for _, w := range warnings {
+		if strings.Contains(w, "text mismatch") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("warnings missing mismatch complaint: %v", warnings)
+	}
+}
+
+func TestValidatePhaseResultWarnsIssuesFoundWithoutStructuredIssues(t *testing.T) {
+	result := FinalResult{
+		TaskState: "done",
+		Verdict:   "issues_found",
+		VerifiedCriteria: []CriterionCheck{{
+			Criterion: "tests pass",
+			Met:       false,
+			Evidence:  "missing regression test",
+		}},
+	}
+	warnings := validatePhaseResult(config.PhaseConfig{Name: "review"}, request.Detail{
+		DoneWhen: []string{"tests pass"},
+	}, &result, nil)
+	if len(warnings) == 0 {
+		t.Fatal("expected warnings")
+	}
+	found := false
+	for _, w := range warnings {
+		if strings.Contains(w, "no structured issues") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("warnings missing structured issues complaint: %v", warnings)
+	}
+}
+
+func TestValidatePhaseResultWarnsFixWithoutAddressingAllReviewIssues(t *testing.T) {
+	result := FinalResult{
+		TaskState: "done",
+		AddressedIssues: []IssueResolution{{
+			ID:          "R1",
+			Resolution:  "fixed",
+			Description: "handled it",
+		}},
+	}
+	warnings := validatePhaseResult(config.PhaseConfig{Name: "fix"}, request.Detail{}, &result, &priorReviewContext{
+		PhaseName: "review",
+		Result: FinalResult{
+			Issues: []ReviewIssue{
+				{ID: "R1", Severity: "must_fix", Description: "first", File: "a.go", Excerpt: "first"},
+				{ID: "R2", Severity: "must_fix", Description: "second", File: "b.go", Excerpt: "second"},
+			},
+		},
+	})
+	if len(warnings) == 0 {
+		t.Fatal("expected warnings")
+	}
+	found := false
+	for _, w := range warnings {
+		if strings.Contains(w, `did not address upstream review issue "R2"`) {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("warnings missing unaddressed issue complaint: %v", warnings)
+	}
+}
+
+func TestValidatePhaseResultAcceptsStructuredCleanReview(t *testing.T) {
+	result := FinalResult{
+		TaskState: "done",
+		Verdict:   "clean",
+		VerifiedCriteria: []CriterionCheck{{
+			Criterion: "tests pass",
+			Met:       true,
+			Evidence:  "go test ./... passed",
+		}},
+	}
+	warnings := validatePhaseResult(config.PhaseConfig{Name: "review"}, request.Detail{
+		DoneWhen: []string{"tests pass"},
+	}, &result, nil)
+	if len(warnings) != 0 {
+		t.Fatalf("unexpected warnings: %v", warnings)
+	}
+	if result.Verdict != "clean" {
+		t.Fatalf("verdict = %q, want clean", result.Verdict)
 	}
 }
 
@@ -957,11 +1256,9 @@ func (w *warningBroker) Run(_ context.Context, call model.Call) (json.RawMessage
 	case 2:
 		return json.RawMessage(`{"task_state":"done","summary_md":"implement","next_action":"check","questions":[],"warnings":["implement warning"],"artifacts":{"implement.md":"# implement\n"}}`), nil
 	case 3:
-		return json.RawMessage(`{"task_state":"done","summary_md":"check","next_action":"review","questions":[],"warnings":["check warning"],"artifacts":{"check.md":"# check\n"}}`), nil
+		return json.RawMessage(`{"task_state":"done","verdict":"clean","summary_md":"check","next_action":"review","questions":[],"warnings":["check warning"],"verified_criteria":[{"criterion":"tests pass","met":true,"evidence":"verified in check"}],"artifacts":{"check.md":"# check\n"}}`), nil
 	case 4:
-		return json.RawMessage(`{"task_state":"done","summary_md":"review","next_action":"fix","questions":[],"warnings":["review warning"],"artifacts":{"review.md":"# review\n"}}`), nil
-	case 5:
-		return json.RawMessage(`{"task_state":"done","summary_md":"fix","next_action":"acceptance","questions":[],"warnings":["fix warning"],"artifacts":{"fix.md":"# fix\n"}}`), nil
+		return json.RawMessage(`{"task_state":"done","verdict":"clean","summary_md":"review","next_action":"acceptance","questions":[],"warnings":["review warning"],"verified_criteria":[{"criterion":"tests pass","met":true,"evidence":"verified in review"}],"artifacts":{"review.md":"# review\n"}}`), nil
 	default:
 		return nil, errors.New("unexpected phase call")
 	}
@@ -1005,8 +1302,51 @@ func (a *acceptanceRetryBroker) Run(_ context.Context, call model.Call) (json.Ra
 		case strings.Contains(call.Prompt, "Current phase: fix"):
 			name = "fix"
 		}
-		return json.RawMessage(fmt.Sprintf(`{"task_state":"done","summary_md":"%s done","next_action":"next","questions":[],"warnings":[],"artifacts":{"%s.md":"# %s\n"}}`, name, name, name)), nil
+		switch name {
+		case "check":
+			return json.RawMessage(`{"task_state":"done","verdict":"clean","summary_md":"check done","next_action":"review","questions":[],"warnings":[],"verified_criteria":[{"criterion":"acceptance passes","met":true,"evidence":"check reviewed current changes"}],"artifacts":{"check.md":"# check\n"}}`), nil
+		case "review":
+			return json.RawMessage(`{"task_state":"done","verdict":"clean","summary_md":"review done","next_action":"acceptance","questions":[],"warnings":[],"verified_criteria":[{"criterion":"acceptance passes","met":true,"evidence":"review found no blockers"}],"artifacts":{"review.md":"# review\n"}}`), nil
+		default:
+			return json.RawMessage(fmt.Sprintf(`{"task_state":"done","summary_md":"%s done","next_action":"next","questions":[],"warnings":[],"artifacts":{"%s.md":"# %s\n"}}`, name, name, name)), nil
+		}
 	default:
 		return nil, errors.New("unexpected mode")
+	}
+}
+
+type reReviewBroker struct {
+	reviewCalls int
+}
+
+func (r *reReviewBroker) Check(context.Context, string) error { return nil }
+
+func (r *reReviewBroker) Run(_ context.Context, call model.Call) (json.RawMessage, error) {
+	if strings.Contains(call.SchemaJSON, `"done_when"`) {
+		return json.RawMessage(`{"goal":"goal","tasks":["task"],"done_when":["fixed.txt exists"],"notes":[]}`), nil
+	}
+	if strings.Contains(call.SchemaJSON, `"decision"`) {
+		return nil, errors.New("router should not be needed")
+	}
+	switch {
+	case strings.Contains(call.Prompt, "Current phase: plan"):
+		return json.RawMessage(`{"task_state":"done","summary_md":"plan done","next_action":"implement","questions":[],"warnings":[],"artifacts":{"plan.md":"# plan\n"}}`), nil
+	case strings.Contains(call.Prompt, "Current phase: implement"):
+		return json.RawMessage(`{"task_state":"done","summary_md":"implement done","next_action":"check","questions":[],"warnings":[],"artifacts":{"implement.md":"# implement\n"}}`), nil
+	case strings.Contains(call.Prompt, "Current phase: check"):
+		return json.RawMessage(`{"task_state":"done","verdict":"clean","summary_md":"check done","next_action":"review","questions":[],"warnings":[],"verified_criteria":[{"criterion":"fixed.txt exists","met":true,"evidence":"lightweight check"}],"artifacts":{"check.md":"# check\n"}}`), nil
+	case strings.Contains(call.Prompt, "Current phase: review"):
+		r.reviewCalls++
+		if r.reviewCalls == 1 {
+			return json.RawMessage(`{"task_state":"done","verdict":"issues_found","summary_md":"review found issues","next_action":"fix","questions":[],"warnings":[],"verified_criteria":[{"criterion":"fixed.txt exists","met":false,"evidence":"file missing"}],"issues":[{"id":"R1","severity":"must_fix","file":"main.go","line":1,"excerpt":"func main() {}","description":"create fixed.txt before acceptance"}],"artifacts":{"review.md":"# review\n"}}`), nil
+		}
+		return json.RawMessage(`{"task_state":"done","verdict":"clean","summary_md":"review clean","next_action":"acceptance","questions":[],"warnings":[],"verified_criteria":[{"criterion":"fixed.txt exists","met":true,"evidence":"fixed.txt now exists"}],"artifacts":{"review.md":"# review\n"}}`), nil
+	case strings.Contains(call.Prompt, "Current phase: fix"):
+		if err := os.WriteFile(filepath.Join(call.WorkspaceRoot, "fixed.txt"), []byte("ok\n"), 0o644); err != nil {
+			return nil, err
+		}
+		return json.RawMessage(`{"task_state":"done","summary_md":"fix done","next_action":"review","questions":[],"warnings":[],"addressed_issues":[{"id":"R1","resolution":"fixed","description":"created fixed.txt"}],"artifacts":{"fix.md":"# fix\n"}}`), nil
+	default:
+		return nil, errors.New("unexpected phase prompt")
 	}
 }

@@ -134,6 +134,7 @@ func Deterministic(lastPhase string, lastTaskState string, lastVerdict string, p
 		return Decision{}, false
 	}
 	if strings.HasPrefix(lastPhase, "review") {
+		phase, _ := findPhase(phases, lastPhase)
 		switch strings.TrimSpace(lastVerdict) {
 		case "clean":
 			if next, ok := nextRunnableNonFixPhaseAfter(lastPhase, phases, runs); ok {
@@ -146,6 +147,13 @@ func Deterministic(lastPhase string, lastTaskState string, lastVerdict string, p
 			}
 			return Decision{Decision: "done", Reason: "review found no actionable issues and there is no later non-fix phase to run", ReasonCode: "review_clean_complete"}, true
 		case "issues_found":
+			if phase.MaxRuns > 0 && runs[lastPhase] >= phase.MaxRuns {
+				return Decision{
+					Decision:   "blocked",
+					Reason:     "review found actionable issues on its final allowed pass; stop instead of routing to another fix without re-review budget",
+					ReasonCode: "review_final_pass_blocked",
+				}, true
+			}
 			if next, ok := nextRunnablePhaseAfterMatching(phases, runs, lastPhase, isFixPhase); ok {
 				return Decision{
 					Decision:   "continue",
@@ -155,6 +163,35 @@ func Deterministic(lastPhase string, lastTaskState string, lastVerdict string, p
 				}, true
 			}
 			return Decision{Decision: "blocked", Reason: "review found actionable issues but no downstream fix phase is available", ReasonCode: "review_fix_missing"}, true
+		case "partial":
+			if phase.MaxRuns > 0 && runs[lastPhase] >= phase.MaxRuns {
+				return Decision{
+					Decision:   "blocked",
+					Reason:     "review ended with partial verification on its final allowed pass; stop instead of continuing without a verified rerun path",
+					ReasonCode: "review_partial_blocked",
+				}, true
+			}
+			if next, ok := nextRunnablePhaseAfterMatching(phases, runs, lastPhase, isFixPhase); ok {
+				return Decision{
+					Decision:   "continue",
+					NextPhase:  next,
+					Reason:     "review verification was incomplete; continue to the nearest later fix phase before rerunning review",
+					ReasonCode: "review_partial_to_fix",
+				}, true
+			}
+			return Decision{Decision: "blocked", Reason: "review verification was incomplete and no downstream fix phase is available", ReasonCode: "review_partial_fix_missing"}, true
+		}
+	}
+	if strings.HasPrefix(lastPhase, "fix") {
+		if next, ok := previousRunnablePhaseBeforeMatching(phases, runs, lastPhase, func(phase config.PhaseConfig) bool {
+			return strings.HasPrefix(phase.Name, "review")
+		}); ok {
+			return Decision{
+				Decision:   "continue",
+				NextPhase:  next,
+				Reason:     "fix completed; rerun the nearest earlier review phase while review budget remains",
+				ReasonCode: "fix_to_review",
+			}, true
 		}
 	}
 	if lastPhase == "acceptance" {
@@ -218,6 +255,30 @@ func nextRunnableNonFixPhaseAfter(after string, phases []config.PhaseConfig, run
 	return nextRunnablePhaseAfterMatching(phases, runs, after, func(phase config.PhaseConfig) bool {
 		return !isFixPhase(phase)
 	})
+}
+
+func previousRunnablePhaseBeforeMatching(phases []config.PhaseConfig, runs map[string]int, before string, match func(config.PhaseConfig) bool) (string, bool) {
+	beforeIndex := -1
+	for i, phase := range phases {
+		if phase.Name == before {
+			beforeIndex = i
+			break
+		}
+	}
+	if beforeIndex <= 0 {
+		return "", false
+	}
+	for i := beforeIndex - 1; i >= 0; i-- {
+		phase := phases[i]
+		if !match(phase) {
+			continue
+		}
+		if runs[phase.Name] >= phase.MaxRuns {
+			return "", false
+		}
+		return phase.Name, true
+	}
+	return "", false
 }
 
 func isVerificationPhase(name string) bool {
