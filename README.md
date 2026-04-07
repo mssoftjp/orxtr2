@@ -105,9 +105,9 @@ If you want a checked-in template without making it active, keep `.orxtr2/config
 
 Runtime-generated state is limited to:
 
-- `.orxtr2/current/`
-- `.orxtr2/current.next/`
-- `.orxtr2/current.bak/`
+- `.orxtr2/current` (symlink to the latest run under `runs/`)
+- `.orxtr2/runs/`
+- `.orxtr2/current.legacy/` during one-time migration from the legacy layout
 - `.orxtr2/run.lock`
 - the managed worktree root outside the repo when worktrees are enabled
 
@@ -119,39 +119,48 @@ Each workspace allows one active `orxtr2 run` at a time. Use a separate clone if
 .orxtr2/
   config.json
   config.sample.json
-  current/
-    request.md
-    detail.json
-    status.json
-    worktree.json
-    phase-catalog.json
-    context/
-      handoff.md
-      inputs.json
-    phases/
-      01-plan/
-        prompt.md
-        result.json
-        plan.md
-      02-implement/
-        prompt.md
-        result.json
-        implement.md
-      ...
-      06-acceptance/
-        prompt.md
-        result.json
-        acceptance.md
-    router/
-      01.json
-      latest.json
-  current.next/
-  current.bak/
+  runs/
+    run-20260408T143022-a3f1/
+      request.md
+      detail.json
+      status.json
+      worktree.json
+      phase-catalog.json
+      context/
+        handoff.md
+        inputs.json
+      phases/
+        01-plan/
+          prompt.md
+          result.json
+          plan.md
+        02-implement/
+          prompt.md
+          result.json
+          implement.md
+        ...
+        06-acceptance/
+          prompt.md
+          result.json
+          acceptance.md
+      router/
+        01.json
+        latest.json
+  current -> runs/run-20260408T143022-a3f1
+  current.legacy/
 ```
 
-`current.next/` is the staging directory for a new run. Once the initial runtime state is ready, it is promoted to `current/`, and the previous `current/` is moved to `current.bak/`.
+Each run gets its own immutable artifact directory under `runs/`. `current` is a symlink to the latest run, so `show status`, `show router`, and `show phase` continue to read through `.orxtr2/current/...` even though artifacts are retained by run ID.
 
-Managed worktrees are retained after a run for inspection, then cleaned up at the start of the next run before reuse. If worktrees are disabled or unavailable, `orxtr2` falls back to in-place execution and records the reason in `.orxtr2/current/worktree.json`.
+When worktree mode is enabled, the managed worktree path is also run-scoped by default. The source repo remains the canonical store for `.orxtr2/runs/`, and the managed worktree gets a thin `.orxtr2/` mirror with symlinks for `config.json`, `config.sample.json`, `runs`, `current`, and `run.lock`. From the managed worktree, `.orxtr2/current` is intentionally a two-hop symlink that resolves through the source repo's `current` symlink so it always follows the latest activated run, and `.orxtr2/run.lock` keeps managed-worktree runs in the same lock domain as the source repo.
+
+If an older workspace still has `.orxtr2/current/` as a real directory, the next successful run migrates it to `.orxtr2/current.legacy/` before creating the `current` symlink.
+
+Managed worktrees are retained after a run for inspection, then cleaned up best-effort at the start of the next run. If worktrees are disabled or unavailable, `orxtr2` falls back to in-place execution and records the reason in `.orxtr2/current/worktree.json`.
+
+If `worktree.root` is explicitly configured, that fixed path is used as-is and run-scoped path isolation is disabled for that workspace. In that mode, stale cleanup still depends on the previous run being removed successfully before the next `git worktree add`.
+
+If an agent phase fails before returning structured output, `orxtr2` writes `.orxtr2/current/phases/<nn>-<phase>/diagnostic.json` with provider/model/effort and any available structured diagnostic details from the provider error.
 
 For `check`, `review`, and `fix`, each phase `result.json` may also contain structured verification data such as `verified_criteria`, `issues`, and `addressed_issues`. These are internal runtime artifacts; the documented CLI JSON surfaces remain unchanged.
 
@@ -180,9 +189,10 @@ Inspect phases receive `git diff --stat`, and `check` / `review` also receive a 
 For Go workspaces, the default acceptance heuristic is:
 
 - always add `go test ./...`
-- prefer `go build ./cmd/orxtr2` when `cmd/orxtr2` exists
+- run `go build` with a temporary output directory so acceptance does not dirty the workspace
+- prefer `./cmd/orxtr2` when `cmd/orxtr2` exists
 - otherwise prefer the only `cmd/*` target when there is exactly one
-- otherwise fall back to `go build ./...`
+- otherwise fall back to `./...`
 
 `doctor` prints the heuristic reason so the default is auditable before the first run.
 

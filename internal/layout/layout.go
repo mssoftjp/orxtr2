@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 )
 
 type BackupState struct {
@@ -17,8 +19,9 @@ type BackupState struct {
 
 type Layout struct {
 	StoreRoot        string
+	RunsRoot         string
+	CurrentPath      string
 	CurrentRoot      string
-	CurrentName      string
 	ContextDir       string
 	PhasesDir        string
 	RouterDir        string
@@ -34,17 +37,27 @@ type Layout struct {
 
 func New(workspaceRoot string) Layout {
 	storeRoot := filepath.Join(workspaceRoot, ".orxtr2")
-	return newLayout(storeRoot, "current")
+	currentPath := filepath.Join(storeRoot, "current")
+	currentRoot := resolveCurrentRoot(currentPath)
+	return buildLayout(storeRoot, currentPath, currentRoot)
 }
 
-func newLayout(storeRoot, currentName string) Layout {
-	currentRoot := filepath.Join(storeRoot, currentName)
+func NewRun(workspaceRoot, runID string) Layout {
+	storeRoot := filepath.Join(workspaceRoot, ".orxtr2")
+	currentPath := filepath.Join(storeRoot, "current")
+	currentRoot := filepath.Join(storeRoot, "runs", "run-"+strings.TrimSpace(runID))
+	return buildLayout(storeRoot, currentPath, currentRoot)
+}
+
+func buildLayout(storeRoot, currentPath, currentRoot string) Layout {
+	runsRoot := filepath.Join(storeRoot, "runs")
 	contextDir := filepath.Join(currentRoot, "context")
 	routerDir := filepath.Join(currentRoot, "router")
 	return Layout{
 		StoreRoot:        storeRoot,
+		RunsRoot:         runsRoot,
+		CurrentPath:      currentPath,
 		CurrentRoot:      currentRoot,
-		CurrentName:      currentName,
 		ContextDir:       contextDir,
 		PhasesDir:        filepath.Join(currentRoot, "phases"),
 		RouterDir:        routerDir,
@@ -59,53 +72,40 @@ func newLayout(storeRoot, currentName string) Layout {
 	}
 }
 
-func (l Layout) EnsureStore() error {
-	return os.MkdirAll(l.StoreRoot, 0o755)
-}
-
-func (l Layout) Next() Layout {
-	return newLayout(l.StoreRoot, "current.next")
-}
-
-func (l Layout) Backup() Layout {
-	return newLayout(l.StoreRoot, "current.bak")
-}
-
-func (l Layout) DescribeBackup() BackupState {
-	backup := l.Backup()
-	if _, err := os.Stat(backup.CurrentRoot); err == nil {
-		return BackupState{
-			Exists:            true,
-			Path:              backup.CurrentRoot,
-			NextPath:          l.Next().CurrentRoot,
-			ReplacementPolicy: "current.next stages the next run and replaces current.bak on the next successful promotion",
-			Summary:           "previous promoted run snapshot retained until the next successful promotion",
+func resolveCurrentRoot(currentPath string) string {
+	info, err := os.Lstat(currentPath)
+	if err != nil {
+		return currentPath
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		if resolved := canonicalPath(currentPath); resolved != "" {
+			return resolved
 		}
 	}
-	return BackupState{
-		Exists:            false,
-		Path:              backup.CurrentRoot,
-		NextPath:          l.Next().CurrentRoot,
-		ReplacementPolicy: "current.next stages the next run and creates current.bak during the next successful promotion",
-		Summary:           "no backup snapshot present",
-	}
+	return currentPath
 }
 
-func (l Layout) ResetCurrent() error {
-	if err := os.RemoveAll(l.CurrentRoot); err != nil {
-		return err
+func canonicalPath(path string) string {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return ""
 	}
-	return l.EnsureRunDirs()
+	return filepath.Clean(resolved)
 }
 
-func (l Layout) Reset() error {
-	if err := os.RemoveAll(l.CurrentRoot); err != nil {
-		return err
+func (l Layout) EnsureStore() error {
+	for _, dir := range []string{l.StoreRoot, l.RunsRoot} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
 func (l Layout) EnsureRunDirs() error {
+	if err := l.EnsureStore(); err != nil {
+		return err
+	}
 	for _, dir := range []string{l.CurrentRoot, l.ContextDir, l.PhasesDir, l.RouterDir} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return err
@@ -114,36 +114,116 @@ func (l Layout) EnsureRunDirs() error {
 	return nil
 }
 
-func (l Layout) PrepareNext() (Layout, error) {
-	next := l.Next()
-	if err := next.Reset(); err != nil {
-		return Layout{}, err
-	}
-	if err := next.EnsureRunDirs(); err != nil {
-		return Layout{}, err
-	}
-	return next, nil
-}
-
-func (l Layout) Promote(next Layout) error {
-	backup := l.Backup()
-	if err := backup.Reset(); err != nil {
+func (l Layout) ActivateRun() error {
+	if err := l.EnsureStore(); err != nil {
 		return err
 	}
-	if _, err := os.Stat(l.CurrentRoot); err == nil {
-		if err := os.Rename(l.CurrentRoot, backup.CurrentRoot); err != nil {
-			return err
-		}
-	} else if !os.IsNotExist(err) {
+	if err := l.EnsureRunDirs(); err != nil {
 		return err
 	}
-	if err := os.Rename(next.CurrentRoot, l.CurrentRoot); err != nil {
-		if _, restoreErr := os.Stat(backup.CurrentRoot); restoreErr == nil {
-			_ = os.Rename(backup.CurrentRoot, l.CurrentRoot)
-		}
+	if err := prepareCurrentPath(l.CurrentPath); err != nil {
+		return err
+	}
+	target, err := filepath.Rel(l.StoreRoot, l.CurrentRoot)
+	if err != nil {
+		return err
+	}
+	tempPath := l.CurrentPath + ".tmp"
+	_ = os.Remove(tempPath)
+	if err := os.Symlink(target, tempPath); err != nil {
+		return err
+	}
+	if err := os.Rename(tempPath, l.CurrentPath); err != nil {
+		_ = os.Remove(tempPath)
 		return err
 	}
 	return nil
+}
+
+func prepareCurrentPath(currentPath string) error {
+	info, err := os.Lstat(currentPath)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return os.Remove(currentPath)
+	}
+	if !info.IsDir() {
+		return os.Remove(currentPath)
+	}
+	legacyPath := currentPath + ".legacy"
+	if _, err := os.Stat(legacyPath); os.IsNotExist(err) {
+		return os.Rename(currentPath, legacyPath)
+	} else if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return os.RemoveAll(currentPath)
+}
+
+func (l Layout) DescribeBackup() BackupState {
+	runs := listRuns(l.RunsRoot)
+	currentRoot := filepath.Clean(resolveCurrentRoot(l.CurrentPath))
+	var previous string
+	for _, runRoot := range runs {
+		if samePath(runRoot, currentRoot) {
+			continue
+		}
+		previous = runRoot
+		break
+	}
+	if previous == "" {
+		return BackupState{
+			Exists:            false,
+			Path:              l.RunsRoot,
+			NextPath:          l.CurrentPath,
+			ReplacementPolicy: "current is a symlink to the latest run under runs/, and older run snapshots remain in runs/ until manually pruned",
+			Summary:           "no backup snapshot present",
+		}
+	}
+	return BackupState{
+		Exists:            true,
+		Path:              previous,
+		NextPath:          l.CurrentPath,
+		ReplacementPolicy: "current is a symlink to the latest run under runs/, and older run snapshots remain in runs/ until manually pruned",
+		Summary:           "previous run snapshot retained under runs/",
+	}
+}
+
+func samePath(left, right string) bool {
+	left = filepath.Clean(left)
+	right = filepath.Clean(right)
+	if left == right {
+		return true
+	}
+	leftResolved := canonicalPath(left)
+	rightResolved := canonicalPath(right)
+	return leftResolved != "" && rightResolved != "" && leftResolved == rightResolved
+}
+
+func listRuns(runsRoot string) []string {
+	entries, err := os.ReadDir(runsRoot)
+	if err != nil {
+		return nil
+	}
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if strings.HasPrefix(name, "run-") {
+			names = append(names, name)
+		}
+	}
+	sort.Sort(sort.Reverse(sort.StringSlice(names)))
+	paths := make([]string, 0, len(names))
+	for _, name := range names {
+		paths = append(paths, filepath.Join(runsRoot, name))
+	}
+	return paths
 }
 
 func (l Layout) PhaseDir(step int, name string) string {

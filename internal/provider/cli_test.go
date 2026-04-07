@@ -266,6 +266,48 @@ exit 1
 	}
 }
 
+func TestCLIBrokerRunUsesCodexResultFileOnExitError(t *testing.T) {
+	binDir := t.TempDir()
+	script := filepath.Join(binDir, "codex")
+	body := `#!/bin/sh
+set -eu
+result_path=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --output-last-message)
+      result_path="$2"
+      shift 2
+      ;;
+    *)
+      shift
+      ;;
+  esac
+done
+cat >/dev/null
+printf '{"task_state":"done","verdict":"","summary_md":"result_file_recovered","next_action":"none","questions":[],"warnings":[]}\n' >"$result_path"
+echo "warning on stderr" >&2
+exit 1
+`
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	raw, err := (CLIBroker{}).Run(context.Background(), model.Call{
+		Provider:      "codex",
+		Mode:          "inspect",
+		Prompt:        "ignored",
+		WorkspaceRoot: t.TempDir(),
+		OutputDir:     t.TempDir(),
+		SchemaJSON:    `{"type":"object","additionalProperties":false}`,
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := string(raw); !strings.Contains(got, `"summary_md":"result_file_recovered"`) {
+		t.Fatalf("raw = %s", got)
+	}
+}
+
 func TestCLIBrokerRunRecoversCodexStructuredOutputWhenResultFileIsMissing(t *testing.T) {
 	binDir := t.TempDir()
 	script := filepath.Join(binDir, "codex")

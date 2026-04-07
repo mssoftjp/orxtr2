@@ -11,7 +11,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/mssoftjp/orxtr2/internal/config"
 	"github.com/mssoftjp/orxtr2/internal/layout"
@@ -44,7 +43,7 @@ func Read(path string) (Info, error) {
 	return info, nil
 }
 
-func Prepare(ctx context.Context, ws workspace.Info, cfg config.WorktreeConfig, _ layout.Layout, mode string, prior *Info) (Info, []string, error) {
+func Prepare(ctx context.Context, ws workspace.Info, cfg config.WorktreeConfig, sourceLayout layout.Layout, mode string, prior *Info, runID string) (Info, []string, error) {
 	info := Info{
 		Mode:          "in_place",
 		SourceRoot:    ws.Root,
@@ -76,9 +75,12 @@ func Prepare(ctx context.Context, ws workspace.Info, cfg config.WorktreeConfig, 
 	if strings.TrimSpace(managedRoot) == "" {
 		parent := filepath.Dir(ws.Root)
 		repoID := stableRepoID(ws)
-		managedRoot = filepath.Join(parent, ".orxtr2-worktrees", repoID, "current")
+		managedRoot = filepath.Join(parent, ".orxtr2-worktrees", repoID)
+		managedRoot = filepath.Join(managedRoot, "run-"+strings.TrimSpace(runID))
+	} else {
+		warnings = append(warnings, "worktree.root is explicitly set; run-scoped path isolation is disabled and stale cleanup depends on cleanupPrior success")
 	}
-	branch := cfg.BranchPrefix + time.Now().UTC().Format("20060102T150405")
+	branch := cfg.BranchPrefix + strings.TrimSpace(runID)
 	if err := os.MkdirAll(filepath.Dir(managedRoot), 0o755); err != nil {
 		info.FallbackReason = "cannot create worktree root"
 		info.RetentionPolicy = "run in place because the managed worktree root could not be prepared"
@@ -96,7 +98,10 @@ func Prepare(ctx context.Context, ws workspace.Info, cfg config.WorktreeConfig, 
 	info.ManagedRoot = managedRoot
 	info.Branch = branch
 	info.CleanupOnNextRun = true
-	info.RetentionPolicy = "managed worktree is retained for inspection after the run, then removed at the start of the next orxtr2 run before reuse"
+	info.RetentionPolicy = "managed worktree is retained for inspection after the run, and prior retained worktrees are cleaned up best-effort on the next orxtr2 run"
+	if mirrorWarnings := ensureMirror(ctx, managedRoot, sourceLayout); len(mirrorWarnings) > 0 {
+		warnings = append(warnings, mirrorWarnings...)
+	}
 	return info, warnings, nil
 }
 
@@ -111,6 +116,87 @@ func cleanupPrior(ctx context.Context, prior *Info) error {
 		return err
 	}
 	return os.RemoveAll(prior.ManagedRoot)
+}
+
+func ensureMirror(ctx context.Context, managedRoot string, sourceLayout layout.Layout) []string {
+	mirrorRoot := filepath.Join(managedRoot, ".orxtr2")
+	var warnings []string
+	if err := excludeWorktreeMirror(ctx, managedRoot); err != nil {
+		warnings = append(warnings, fmt.Sprintf("worktree mirror exclude setup failed at %s: %v", managedRoot, err))
+	}
+	if err := os.MkdirAll(mirrorRoot, 0o755); err != nil {
+		return append(warnings, fmt.Sprintf("worktree mirror setup failed at %s: %v", mirrorRoot, err))
+	}
+	links := map[string]string{
+		filepath.Join(mirrorRoot, "config.json"):        filepath.Join(sourceLayout.StoreRoot, "config.json"),
+		filepath.Join(mirrorRoot, "config.sample.json"): filepath.Join(sourceLayout.StoreRoot, "config.sample.json"),
+		filepath.Join(mirrorRoot, "runs"):               sourceLayout.RunsRoot,
+		filepath.Join(mirrorRoot, "current"):            sourceLayout.CurrentPath,
+		filepath.Join(mirrorRoot, "run.lock"):           filepath.Join(sourceLayout.StoreRoot, "run.lock"),
+	}
+	for linkPath, target := range links {
+		if err := ensureMirrorLink(target, linkPath); err != nil {
+			warnings = append(warnings, fmt.Sprintf("worktree mirror setup failed for %s -> %s: %v", linkPath, target, err))
+		}
+	}
+	return warnings
+}
+
+func excludeWorktreeMirror(ctx context.Context, managedRoot string) error {
+	excludePath, err := worktreeExcludePath(ctx, managedRoot)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(excludePath), 0o755); err != nil {
+		return err
+	}
+	data, err := os.ReadFile(excludePath)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if strings.Contains(string(data), ".orxtr2/") {
+		return nil
+	}
+	if len(data) > 0 && data[len(data)-1] != '\n' {
+		data = append(data, '\n')
+	}
+	data = append(data, []byte(".orxtr2/\n")...)
+	return os.WriteFile(excludePath, data, 0o644)
+}
+
+func worktreeExcludePath(ctx context.Context, managedRoot string) (string, error) {
+	cmd := exec.CommandContext(ctx, "git", "-C", managedRoot, "rev-parse", "--git-path", "info/exclude")
+	out, err := cmd.Output()
+	if err != nil {
+		return "", err
+	}
+	excludePath := strings.TrimSpace(string(out))
+	if filepath.IsAbs(excludePath) {
+		return excludePath, nil
+	}
+	return filepath.Join(managedRoot, excludePath), nil
+}
+
+func ensureMirrorLink(target, linkPath string) error {
+	if preserveExistingConfigFile(linkPath) {
+		return nil
+	}
+	if err := os.RemoveAll(linkPath); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return os.Symlink(target, linkPath)
+}
+
+func preserveExistingConfigFile(linkPath string) bool {
+	base := filepath.Base(linkPath)
+	if base != "config.json" && base != "config.sample.json" {
+		return false
+	}
+	info, err := os.Lstat(linkPath)
+	if err != nil {
+		return false
+	}
+	return info.Mode()&os.ModeSymlink == 0 && !info.IsDir()
 }
 
 func gitRun(ctx context.Context, dir string, args ...string) error {

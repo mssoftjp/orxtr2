@@ -40,7 +40,7 @@ func TestDefaultUsesSixPhaseCatalog(t *testing.T) {
 	if !strings.Contains(cfg.Phases[2].Instructions, `Return verdict clean`) || !strings.Contains(cfg.Phases[3].Instructions, `Return verdict clean`) {
 		t.Fatalf("expected verdict instructions in check/review phases: check=%q review=%q", cfg.Phases[2].Instructions, cfg.Phases[3].Instructions)
 	}
-	if got := cfg.Acceptance.Commands; len(got) != 2 || got[0] != "go test ./..." || got[1] != "go build ./cmd/orxtr2" {
+	if got := cfg.Acceptance.Commands; len(got) != 2 || got[0] != "go test ./..." || got[1] != goBuildAcceptanceCommand("./cmd/orxtr2") {
 		t.Fatalf("acceptance commands = %#v", got)
 	}
 	if cfg.Acceptance.Heuristic == "" {
@@ -54,7 +54,7 @@ func TestDefaultFallsBackToGoBuildAllWhenCmdOrxtr2Missing(t *testing.T) {
 		t.Fatalf("WriteFile(go.mod): %v", err)
 	}
 	cfg := Default(root)
-	if got := cfg.Acceptance.Commands; len(got) != 2 || got[1] != "go build ./..." {
+	if got := cfg.Acceptance.Commands; len(got) != 2 || got[1] != goBuildAcceptanceCommand("./...") {
 		t.Fatalf("acceptance commands = %#v", got)
 	}
 }
@@ -68,7 +68,7 @@ func TestDefaultUsesSingleCmdTargetWhenOnlyOneExists(t *testing.T) {
 		t.Fatalf("MkdirAll(cmd/demo): %v", err)
 	}
 	cfg := Default(root)
-	if got := cfg.Acceptance.Commands; len(got) != 2 || got[1] != "go build ./cmd/demo" {
+	if got := cfg.Acceptance.Commands; len(got) != 2 || got[1] != goBuildAcceptanceCommand("./cmd/demo") {
 		t.Fatalf("acceptance commands = %#v", got)
 	}
 }

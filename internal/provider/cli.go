@@ -55,6 +55,19 @@ func (e *DiagnosticError) Error() string {
 	return fmt.Sprintf("%s: %s (%s)", e.Provider, e.Summary, e.Detail)
 }
 
+func (e *DiagnosticError) DiagnosticInfo() map[string]any {
+	if e == nil {
+		return nil
+	}
+	info := map[string]any{
+		"provider": e.Provider,
+		"kind":     string(e.Kind),
+		"summary":  e.Summary,
+		"detail":   e.Detail,
+	}
+	return info
+}
+
 func Describe(err error) string {
 	var diag *DiagnosticError
 	if errors.As(err, &diag) {
@@ -194,38 +207,49 @@ func (CLIBroker) Run(ctx context.Context, call model.Call) (json.RawMessage, err
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
+		if raw, ok := readCodexResultFile(resultPath); ok {
+			return raw, nil
+		}
 		if recovered, ok := recoverCodexStructuredOutput(stdout.Bytes()); ok {
 			return recovered, nil
 		}
 		return nil, classifyCLIError(call.Provider, err, stderr.String())
 	}
+	if out, ok := readCodexResultFile(resultPath); ok {
+		return out, nil
+	}
+	if recovered, ok := recoverCodexStructuredOutput(stdout.Bytes()); ok {
+		return recovered, nil
+	}
 	if raw, err := os.ReadFile(resultPath); err == nil {
-		out := bytes.TrimSpace(raw)
-		if len(out) != 0 {
-			if !json.Valid(out) {
-				return nil, &DiagnosticError{Provider: call.Provider, Kind: DiagnosticStructuredOutput, Summary: "provider wrote invalid JSON to result file", Detail: resultPath}
-			}
-			return out, nil
+		if len(bytes.TrimSpace(raw)) != 0 {
+			return nil, &DiagnosticError{Provider: call.Provider, Kind: DiagnosticStructuredOutput, Summary: "provider wrote invalid JSON to result file", Detail: resultPath}
 		}
 	} else if !os.IsNotExist(err) {
 		return nil, &DiagnosticError{Provider: call.Provider, Kind: DiagnosticStructuredOutput, Summary: "provider result file could not be read", Detail: err.Error()}
 	} else {
-		if recovered, ok := recoverCodexStructuredOutput(stdout.Bytes()); ok {
-			return recovered, nil
-		}
 		return nil, &DiagnosticError{Provider: call.Provider, Kind: DiagnosticStructuredOutput, Summary: "provider did not write the expected result file", Detail: resultPath}
 	}
 	out := bytes.TrimSpace(stdout.Bytes())
 	if len(out) != 0 && json.Valid(out) {
 		return out, nil
 	}
-	if recovered, ok := recoverCodexStructuredOutput(stdout.Bytes()); ok {
-		return recovered, nil
-	}
 	if len(out) != 0 {
 		return nil, &DiagnosticError{Provider: call.Provider, Kind: DiagnosticStructuredOutput, Summary: "provider printed non-JSON output", Detail: strings.TrimSpace(string(out))}
 	}
 	return nil, &DiagnosticError{Provider: call.Provider, Kind: DiagnosticStructuredOutput, Summary: "provider returned empty structured output", Detail: strings.TrimSpace(stderr.String())}
+}
+
+func readCodexResultFile(resultPath string) (json.RawMessage, bool) {
+	raw, err := os.ReadFile(resultPath)
+	if err != nil {
+		return nil, false
+	}
+	out := bytes.TrimSpace(raw)
+	if len(out) == 0 || !json.Valid(out) {
+		return nil, false
+	}
+	return out, true
 }
 
 func recoverCodexStructuredOutput(stdout []byte) (json.RawMessage, bool) {

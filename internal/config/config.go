@@ -103,7 +103,7 @@ func defaultPhases() []PhaseConfig {
 func detectAcceptanceCommands(workspaceRoot string) []string {
 	if _, err := os.Stat(filepath.Join(workspaceRoot, "go.mod")); err == nil {
 		commands := []string{"go test ./..."}
-		commands = append(commands, "go build "+detectGoBuildTarget(workspaceRoot))
+		commands = append(commands, goBuildAcceptanceCommand(detectGoBuildTarget(workspaceRoot)))
 		return commands
 	}
 	return nil
@@ -114,14 +114,18 @@ func detectAcceptanceHeuristic(workspaceRoot string) string {
 		target := detectGoBuildTarget(workspaceRoot)
 		switch target {
 		case "./cmd/orxtr2":
-			return "Go workspace detected: prefer go test ./... and go build ./cmd/orxtr2 because cmd/orxtr2 is present."
+			return "Go workspace detected: prefer go test ./... and a temporary-output go build for ./cmd/orxtr2 because cmd/orxtr2 is present."
 		case "./...":
-			return "Go workspace detected: use go test ./... and go build ./... because there is no single cmd/* target to prefer."
+			return "Go workspace detected: use go test ./... and a temporary-output go build for ./... because there is no single cmd/* target to prefer."
 		default:
-			return fmt.Sprintf("Go workspace detected: use go test ./... and go build %s because it is the only cmd/* target.", target)
+			return fmt.Sprintf("Go workspace detected: use go test ./... and a temporary-output go build for %s because it is the only cmd/* target.", target)
 		}
 	}
 	return "No default acceptance heuristic matched; acceptance commands are empty until configured."
+}
+
+func goBuildAcceptanceCommand(target string) string {
+	return fmt.Sprintf(`tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/orxtr2-go-build.XXXXXX")" && trap 'rm -rf "$tmp_dir"' EXIT && go build -o "$tmp_dir" %s`, target)
 }
 
 func detectGoBuildTarget(workspaceRoot string) string {

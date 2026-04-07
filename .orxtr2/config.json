@@ -18,9 +18,9 @@
   "acceptance": {
     "commands": [
       "go test ./...",
-      "go build ./cmd/orxtr2"
+      "tmp_dir=\"$(mktemp -d \"${TMPDIR:-/tmp}/orxtr2-go-build.XXXXXX\")\" && trap 'rm -rf \"$tmp_dir\"' EXIT && go build -o \"$tmp_dir\" ./cmd/orxtr2"
     ],
-    "heuristic": "Go workspace detected: prefer go test ./... and go build ./cmd/orxtr2 because cmd/orxtr2 is present."
+    "heuristic": "Go workspace detected: prefer go test ./... and a temporary-output go build for ./cmd/orxtr2 because cmd/orxtr2 is present."
   },
   "phases": [
     {

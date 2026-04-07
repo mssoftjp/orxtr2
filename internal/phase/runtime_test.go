@@ -15,6 +15,7 @@ import (
 	"github.com/mssoftjp/orxtr2/internal/config"
 	"github.com/mssoftjp/orxtr2/internal/layout"
 	"github.com/mssoftjp/orxtr2/internal/model"
+	"github.com/mssoftjp/orxtr2/internal/provider"
 	"github.com/mssoftjp/orxtr2/internal/request"
 	"github.com/mssoftjp/orxtr2/internal/workspace"
 )
@@ -215,7 +216,7 @@ func TestRuntimeRunRejectsConcurrentRunInSameWorkspace(t *testing.T) {
 	}
 }
 
-func TestRuntimeRunUsesInvocationSubdirForCompilerRouterAndPhase(t *testing.T) {
+func TestRuntimeRunUsesWorkspaceRootForCompilerRouterAndPhase(t *testing.T) {
 	root := t.TempDir()
 	subdir := filepath.Join(root, "pkg", "feature")
 	if err := os.MkdirAll(subdir, 0o755); err != nil {
@@ -240,7 +241,7 @@ func TestRuntimeRunUsesInvocationSubdirForCompilerRouterAndPhase(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	want := subdir
+	want := root
 	for _, got := range append(append([]string{}, broker.compilerRoots...), append(broker.phaseRoots, broker.routerRoots...)...) {
 		if got != want {
 			t.Fatalf("workspace root = %q, want %q", got, want)
@@ -251,7 +252,7 @@ func TestRuntimeRunUsesInvocationSubdirForCompilerRouterAndPhase(t *testing.T) {
 	}
 }
 
-func TestRuntimeRunReusesManagedWorktreePathAcrossRuns(t *testing.T) {
+func TestRuntimeRunUsesDistinctManagedWorktreePathAcrossRuns(t *testing.T) {
 	root := initGitRepo(t)
 	cfg := config.Default(root)
 	runCount := 0
@@ -310,8 +311,55 @@ func TestRuntimeRunReusesManagedWorktreePathAcrossRuns(t *testing.T) {
 	if second.Mode != "worktree" {
 		t.Fatalf("second mode = %q, fallback=%q", second.Mode, second.FallbackReason)
 	}
-	if first.ManagedRoot != second.ManagedRoot {
-		t.Fatalf("managed root changed: %q != %q", first.ManagedRoot, second.ManagedRoot)
+	if first.ManagedRoot == second.ManagedRoot {
+		t.Fatalf("managed root reused: %q", first.ManagedRoot)
+	}
+	if !strings.Contains(first.ManagedRoot, "run-") || !strings.Contains(second.ManagedRoot, "run-") {
+		t.Fatalf("managed roots are not run-scoped: %q / %q", first.ManagedRoot, second.ManagedRoot)
+	}
+}
+
+func TestRuntimeRunRetainsPriorRunDirectoriesAndUpdatesCurrentSymlink(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "go.mod"), "module example.com/test\n\ngo 1.26.0\n")
+	writeFile(t, filepath.Join(root, "main.go"), "package main\nfunc main() {}\n")
+	writeFile(t, filepath.Join(root, "main_test.go"), "package main\nimport \"testing\"\nfunc TestOK(t *testing.T){}\n")
+	runAt := func(at time.Time) {
+		rt := Runtime{Broker: &fakeBroker{}, Now: func() time.Time { return at }}
+		result, err := rt.Run(context.Background(), RunOptions{
+			Request:       "## Goal\nImplement\n\n## Tasks\n- code\n\n## Done When\n- tests pass\n",
+			RequestSource: "inline",
+			Config:        config.Default(root),
+			Workspace: workspace.Info{
+				Root:          root,
+				InvocationCWD: root,
+			},
+			Layout:       layout.New(root),
+			ProviderHint: "codex",
+			WorktreeMode: "off",
+		})
+		if err != nil {
+			t.Fatalf("Run(%s): %v", at.Format(time.RFC3339), err)
+		}
+		if result.TaskState != "done" {
+			t.Fatalf("task state at %s = %q", at.Format(time.RFC3339), result.TaskState)
+		}
+	}
+	runAt(time.Date(2026, 4, 8, 12, 0, 0, 0, time.UTC))
+	runAt(time.Date(2026, 4, 8, 12, 0, 1, 0, time.UTC))
+	runs, err := filepath.Glob(filepath.Join(root, ".orxtr2", "runs", "run-*"))
+	if err != nil {
+		t.Fatalf("Glob(runs): %v", err)
+	}
+	if len(runs) != 2 {
+		t.Fatalf("runs = %#v, want 2 entries", runs)
+	}
+	currentTarget, err := os.Readlink(filepath.Join(root, ".orxtr2", "current"))
+	if err != nil {
+		t.Fatalf("Readlink(current): %v", err)
+	}
+	if !strings.Contains(currentTarget, "run-20260408T120001-") {
+		t.Fatalf("current target = %q", currentTarget)
 	}
 }
 
@@ -377,6 +425,145 @@ func TestRuntimeRunPersistsFailureStateAfterPromote(t *testing.T) {
 	}
 	if status.RunState != "finished" || status.TaskState != "retryable_error" {
 		t.Fatalf("status = %+v", status)
+	}
+}
+
+func TestRuntimeRunWritesPhaseDiagnosticForPrimaryProviderFailure(t *testing.T) {
+	root := t.TempDir()
+	cfg := config.Default(root)
+	cfg.Phases = []config.PhaseConfig{{
+		Name:         "plan",
+		Kind:         "agent",
+		Mode:         "inspect",
+		Provider:     "codex",
+		Model:        "gpt-5.4-mini",
+		Effort:       "medium",
+		Purpose:      "plan",
+		Instructions: "plan",
+		OutputFile:   "plan.md",
+		MaxRuns:      1,
+	}}
+	rt := Runtime{Broker: &diagnosticPhaseBroker{
+		phaseErr: &provider.DiagnosticError{
+			Provider: "codex",
+			Kind:     provider.DiagnosticInvocation,
+			Summary:  "provider command failed",
+			Detail:   "exit status 1",
+		},
+	}}
+	_, err := rt.Run(context.Background(), RunOptions{
+		Request:       "## Goal\nImplement\n\n## Tasks\n- code\n\n## Done When\n- tests pass\n",
+		RequestSource: "inline",
+		Config:        cfg,
+		Workspace: workspace.Info{
+			Root:          root,
+			InvocationCWD: root,
+		},
+		Layout:       layout.New(root),
+		ProviderHint: "codex",
+		WorktreeMode: "off",
+	})
+	if err == nil {
+		t.Fatal("expected run error")
+	}
+	diagnosticPath := filepath.Join(root, ".orxtr2", "current", "phases", "01-plan", "diagnostic.json")
+	data, readErr := os.ReadFile(diagnosticPath)
+	if readErr != nil {
+		t.Fatalf("ReadFile(diagnostic): %v", readErr)
+	}
+	var diagnostic struct {
+		Phase    string         `json:"phase"`
+		Mode     string         `json:"mode"`
+		Primary  map[string]any `json:"primary"`
+		Fallback any            `json:"fallback"`
+	}
+	if err := json.Unmarshal(data, &diagnostic); err != nil {
+		t.Fatalf("Unmarshal(diagnostic): %v", err)
+	}
+	if diagnostic.Phase != "plan" || diagnostic.Mode != "inspect" {
+		t.Fatalf("diagnostic = %+v", diagnostic)
+	}
+	if diagnostic.Primary["provider"] != "codex" || diagnostic.Primary["kind"] != string(provider.DiagnosticInvocation) || diagnostic.Primary["detail"] != "exit status 1" {
+		t.Fatalf("primary diagnostic = %#v", diagnostic.Primary)
+	}
+	if diagnostic.Fallback != nil {
+		t.Fatalf("fallback = %#v, want nil", diagnostic.Fallback)
+	}
+	statusData, err := os.ReadFile(filepath.Join(root, ".orxtr2", "current", "status.json"))
+	if err != nil {
+		t.Fatalf("ReadFile(status): %v", err)
+	}
+	var status Status
+	if err := json.Unmarshal(statusData, &status); err != nil {
+		t.Fatalf("Unmarshal(status): %v", err)
+	}
+	found := false
+	for _, warning := range status.Warnings {
+		if strings.Contains(warning, ".orxtr2/current/phases/01-plan/diagnostic.json") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("warnings missing diagnostic path: %#v", status.Warnings)
+	}
+}
+
+func TestRuntimeRunWritesPhaseDiagnosticForPrimaryAndFallbackFailures(t *testing.T) {
+	root := t.TempDir()
+	cfg := config.Default(root)
+	cfg.Phases = []config.PhaseConfig{{
+		Name:         "plan",
+		Kind:         "agent",
+		Mode:         "inspect",
+		Provider:     "codex",
+		Model:        "gpt-5.4-mini",
+		Effort:       "medium",
+		Fallback:     &config.ModelConfig{Provider: "claude", Model: "claude-opus-4-6", Effort: "high"},
+		Purpose:      "plan",
+		Instructions: "plan",
+		OutputFile:   "plan.md",
+		MaxRuns:      1,
+	}}
+	rt := Runtime{Broker: &diagnosticPhaseBroker{
+		phaseErr: &provider.DiagnosticError{
+			Provider: "codex",
+			Kind:     provider.DiagnosticInvocation,
+			Summary:  "provider command failed",
+			Detail:   "exit status 1",
+		},
+		fallbackErr: errors.New("fallback exploded"),
+	}}
+	_, err := rt.Run(context.Background(), RunOptions{
+		Request:       "## Goal\nImplement\n\n## Tasks\n- code\n\n## Done When\n- tests pass\n",
+		RequestSource: "inline",
+		Config:        cfg,
+		Workspace: workspace.Info{
+			Root:          root,
+			InvocationCWD: root,
+		},
+		Layout:       layout.New(root),
+		ProviderHint: "codex",
+		WorktreeMode: "off",
+	})
+	if err == nil {
+		t.Fatal("expected run error")
+	}
+	data, readErr := os.ReadFile(filepath.Join(root, ".orxtr2", "current", "phases", "01-plan", "diagnostic.json"))
+	if readErr != nil {
+		t.Fatalf("ReadFile(diagnostic): %v", readErr)
+	}
+	var diagnostic struct {
+		Primary  map[string]any `json:"primary"`
+		Fallback map[string]any `json:"fallback"`
+	}
+	if err := json.Unmarshal(data, &diagnostic); err != nil {
+		t.Fatalf("Unmarshal(diagnostic): %v", err)
+	}
+	if diagnostic.Primary["provider"] != "codex" {
+		t.Fatalf("primary diagnostic = %#v", diagnostic.Primary)
+	}
+	if diagnostic.Fallback["provider"] != "claude" || diagnostic.Fallback["error"] != "fallback exploded" {
+		t.Fatalf("fallback diagnostic = %#v", diagnostic.Fallback)
 	}
 }
 
@@ -647,6 +834,8 @@ func TestBuildPhasePromptIncludesStructuredDetailAndDiff(t *testing.T) {
 	for _, want := range []string{
 		"## Goal",
 		"Ship the fix",
+		"Artifact rule: do not create or modify that artifact file in the workspace root",
+		"Workspace hygiene: do not leave generated binaries, scratch notes, or temporary files in the repository tree.",
 		"## Tasks",
 		"- update code",
 		"## Done when",
@@ -946,6 +1135,45 @@ func TestValidatePhaseResultDowngradesCleanOnCriterionMismatch(t *testing.T) {
 	}
 }
 
+func TestValidatePhaseResultToleratesBacktickDifferences(t *testing.T) {
+	result := FinalResult{
+		TaskState: "done",
+		Verdict:   "clean",
+		VerifiedCriteria: []CriterionCheck{{
+			Criterion: "focuspulse --top N prints only the N longest sessions.",
+			Met:       true,
+			Evidence:  "confirmed by test output",
+		}},
+	}
+	warnings := validatePhaseResult(config.PhaseConfig{Name: "check"}, request.Detail{
+		DoneWhen: []string{"`focuspulse --top N` prints only the N longest sessions."},
+	}, &result, nil)
+	if result.Verdict != "clean" {
+		t.Fatalf("verdict = %q, want clean (backtick difference should be tolerated)", result.Verdict)
+	}
+	for _, w := range warnings {
+		if strings.Contains(w, "text mismatch") {
+			t.Fatalf("unexpected text mismatch warning: %s", w)
+		}
+	}
+}
+
+func TestNormalizeCriterionText(t *testing.T) {
+	tests := []struct {
+		a, b string
+	}{
+		{"`focuspulse --top N` prints only the top sessions.", "focuspulse --top N prints only the top sessions."},
+		{"**bold** and *italic* text", "bold and italic text"},
+		{"uses  _underscored_  word", "uses underscored word"},
+		{"  extra   spaces  ", "extra spaces"},
+	}
+	for _, tt := range tests {
+		if normalizeCriterionText(tt.a) != normalizeCriterionText(tt.b) {
+			t.Errorf("normalizeCriterionText(%q) != normalizeCriterionText(%q)", tt.a, tt.b)
+		}
+	}
+}
+
 func TestValidatePhaseResultWarnsIssuesFoundWithoutStructuredIssues(t *testing.T) {
 	result := FinalResult{
 		TaskState: "done",
@@ -1235,6 +1463,26 @@ func (p *phaseErrorBroker) Run(_ context.Context, call model.Call) (json.RawMess
 		return json.RawMessage(`{"goal":"goal","tasks":["task"],"done_when":["done"],"notes":[]}`), nil
 	}
 	return nil, errors.New("phase failed")
+}
+
+type diagnosticPhaseBroker struct {
+	phaseErr    error
+	fallbackErr error
+}
+
+func (d *diagnosticPhaseBroker) Check(context.Context, string) error { return nil }
+
+func (d *diagnosticPhaseBroker) Run(_ context.Context, call model.Call) (json.RawMessage, error) {
+	if strings.Contains(call.SchemaJSON, `"done_when"`) {
+		return json.RawMessage(`{"goal":"goal","tasks":["task"],"done_when":["tests pass"],"notes":[]}`), nil
+	}
+	if strings.Contains(call.SchemaJSON, `"decision"`) {
+		return json.RawMessage(`{"decision":"done","next_phase":"","reason":"complete","questions":[]}`), nil
+	}
+	if call.Provider == "claude" {
+		return nil, d.fallbackErr
+	}
+	return nil, d.phaseErr
 }
 
 type warningBroker struct {

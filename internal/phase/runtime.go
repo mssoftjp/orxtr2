@@ -2,6 +2,7 @@ package phase
 
 import (
 	"context"
+	cryptorand "crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -110,6 +111,38 @@ type priorReviewContext struct {
 	Result    FinalResult
 }
 
+type phaseRunError struct {
+	PrimaryErr  error
+	FallbackErr error
+}
+
+func (e *phaseRunError) Error() string {
+	if e == nil {
+		return ""
+	}
+	switch {
+	case e.PrimaryErr == nil && e.FallbackErr == nil:
+		return ""
+	case e.PrimaryErr == nil:
+		return e.FallbackErr.Error()
+	case e.FallbackErr == nil:
+		return e.PrimaryErr.Error()
+	default:
+		return fmt.Sprintf("%s; fallback also failed: %s", e.PrimaryErr, e.FallbackErr)
+	}
+}
+
+func (e *phaseRunError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.PrimaryErr
+}
+
+type diagnosticProvider interface {
+	DiagnosticInfo() map[string]any
+}
+
 func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) {
 	now := r.now()
 	if err := opts.Layout.EnsureStore(); err != nil {
@@ -126,20 +159,18 @@ func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) 
 	defer func() {
 		_ = runLock.Release()
 	}()
-	stagedLayout, err := opts.Layout.PrepareNext()
-	if err != nil {
-		return FinalResult{}, err
-	}
-	defer func() {
-		_ = stagedLayout.Reset()
-	}()
 	priorWorktree, err := worktree.Read(opts.Layout.WorktreePath)
 	if err != nil && !os.IsNotExist(err) {
 		return FinalResult{}, err
 	}
 	resolvedPhases := config.ResolvePhases(opts.Config)
-	sourceExecutionRoot := resolveExecutionDir(opts.Workspace.Root, opts.Workspace.RelativeCWD)
-	if err := os.WriteFile(stagedLayout.RequestPath, []byte(strings.TrimSpace(opts.Request)+"\n"), 0o644); err != nil {
+	sourceExecutionRoot := opts.Workspace.Root
+	runID := newRunID(now)
+	runLayout := layout.NewRun(opts.Workspace.Root, runID)
+	if err := runLayout.EnsureRunDirs(); err != nil {
+		return FinalResult{}, err
+	}
+	if err := os.WriteFile(runLayout.RequestPath, []byte(strings.TrimSpace(opts.Request)+"\n"), 0o644); err != nil {
 		return FinalResult{}, err
 	}
 	var compiler request.Compiler
@@ -154,20 +185,20 @@ func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) 
 	if err != nil {
 		return FinalResult{}, err
 	}
-	if err := stagedLayout.WriteJSON(stagedLayout.DetailPath, detail); err != nil {
+	if err := runLayout.WriteJSON(runLayout.DetailPath, detail); err != nil {
 		return FinalResult{}, err
 	}
-	if err := stagedLayout.WriteJSON(stagedLayout.PhaseCatalogPath, resolvedPhases); err != nil {
+	if err := runLayout.WriteJSON(runLayout.PhaseCatalogPath, resolvedPhases); err != nil {
 		return FinalResult{}, err
 	}
-	wt, warnings, err := worktree.Prepare(ctx, opts.Workspace, opts.Config.Worktree, stagedLayout, opts.WorktreeMode, optionalWorktree(priorWorktree))
+	wt, warnings, err := worktree.Prepare(ctx, opts.Workspace, opts.Config.Worktree, runLayout, opts.WorktreeMode, optionalWorktree(priorWorktree), runID)
 	if err != nil {
 		return FinalResult{}, err
 	}
-	if err := stagedLayout.WriteJSON(stagedLayout.WorktreePath, wt); err != nil {
+	if err := runLayout.WriteJSON(runLayout.WorktreePath, wt); err != nil {
 		return FinalResult{}, err
 	}
-	executionRoot := resolveExecutionDir(wt.ExecutionRoot, opts.Workspace.RelativeCWD)
+	executionRoot := wt.ExecutionRoot
 	worktreeRoot := firstNonEmpty(wt.ManagedRoot, wt.ExecutionRoot)
 
 	totalCap := 0
@@ -186,13 +217,13 @@ func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) 
 		PhaseRuns:     map[string]int{},
 		Warnings:      warnings,
 	}
-	if err := stagedLayout.WriteJSON(stagedLayout.StatusPath, status); err != nil {
+	if err := runLayout.WriteJSON(runLayout.StatusPath, status); err != nil {
 		return FinalResult{}, err
 	}
-	if err := opts.Layout.Promote(stagedLayout); err != nil {
+	if err := runLayout.ActivateRun(); err != nil {
 		return FinalResult{}, err
 	}
-	activeLayout := opts.Layout
+	activeLayout := runLayout
 
 	nextPhase := resolvedPhases[0].Name
 	var final FinalResult
@@ -247,6 +278,11 @@ func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) 
 			}
 			if phaseCtx.Err() == context.DeadlineExceeded && phaseCfg.TimeoutSeconds > 0 {
 				return FinalResult{}, r.failRun(activeLayout, &status, "retryable_error", fmt.Errorf("phase %s timed out after %ds", phaseCfg.Name, phaseCfg.TimeoutSeconds))
+			}
+			if warning, diagErr := writePhaseDiagnostic(activeLayout, phaseDir, step, phaseCfg, err); diagErr != nil {
+				status.Warnings = append(status.Warnings, fmt.Sprintf("phase %s diagnostic write failed: %v", phaseCfg.Name, diagErr))
+			} else if strings.TrimSpace(warning) != "" {
+				status.Warnings = append(status.Warnings, warning)
 			}
 			return FinalResult{}, r.failRun(activeLayout, &status, "retryable_error", err)
 		}
@@ -390,12 +426,12 @@ func (r Runtime) runPhase(ctx context.Context, phaseCfg config.PhaseConfig, exec
 				raw = fallbackRaw
 				err = nil
 			} else {
-				return FinalResult{}, nil, fmt.Errorf("phase %s provider %s failed: %w; fallback %s also failed: %v", phaseCfg.Name, phaseCfg.Provider, err, phaseCfg.Fallback.Provider, fallbackErr)
+				return FinalResult{}, nil, &phaseRunError{PrimaryErr: err, FallbackErr: fallbackErr}
 			}
 		}
 	}
 	if err != nil {
-		return FinalResult{}, nil, err
+		return FinalResult{}, nil, &phaseRunError{PrimaryErr: err}
 	}
 	var result FinalResult
 	if err := json.Unmarshal(raw, &result); err != nil {
@@ -567,6 +603,8 @@ func buildPhasePrompt(detail request.Detail, phaseCfg config.PhaseConfig, status
 	sections = append(sections, fmt.Sprintf("Purpose: %s", phaseCfg.Purpose))
 	sections = append(sections, fmt.Sprintf("Instructions: %s", phaseCfg.Instructions))
 	sections = append(sections, fmt.Sprintf("Required artifact: %s (return it in artifacts with this exact filename)", phaseCfg.OutputFile))
+	sections = append(sections, "Artifact rule: do not create or modify that artifact file in the workspace root; return it only via the structured artifacts field so orxtr2 can materialize it under .orxtr2/current/phases/.")
+	sections = append(sections, "Workspace hygiene: do not leave generated binaries, scratch notes, or temporary files in the repository tree. If you run build commands that would create local outputs, use a temporary output path or remove the artifact before finishing.")
 	sections = append(sections, "", "## Goal", firstNonEmpty(detail.Goal, detail.RawRequest))
 	if len(detail.Tasks) > 0 {
 		sections = append(sections, "", "## Tasks")
@@ -758,6 +796,60 @@ func (r Runtime) now() time.Time {
 	return time.Now().UTC()
 }
 
+func newRunID(now time.Time) string {
+	var suffix [2]byte
+	if _, err := cryptorand.Read(suffix[:]); err == nil {
+		return fmt.Sprintf("%s-%02x%02x", now.UTC().Format("20060102T150405"), suffix[0], suffix[1])
+	}
+	return fmt.Sprintf("%s-%04x", now.UTC().Format("20060102T150405"), uint16(now.UTC().UnixNano()))
+}
+
+func writePhaseDiagnostic(paths layout.Layout, phaseDir string, step int, phaseCfg config.PhaseConfig, runErr error) (string, error) {
+	var phaseErr *phaseRunError
+	if !errors.As(runErr, &phaseErr) || phaseErr == nil {
+		return "", nil
+	}
+	diagnosticPath := filepath.Join(phaseDir, "diagnostic.json")
+	payload := map[string]any{
+		"phase":    phaseCfg.Name,
+		"mode":     phaseCfg.Mode,
+		"error":    runErr.Error(),
+		"primary":  phaseAttemptDiagnostic(config.ModelConfig{Provider: phaseCfg.Provider, Model: phaseCfg.Model, Effort: phaseCfg.Effort}, phaseErr.PrimaryErr),
+		"fallback": nil,
+	}
+	if phaseCfg.Fallback != nil && phaseErr.FallbackErr != nil {
+		payload["fallback"] = phaseAttemptDiagnostic(*phaseCfg.Fallback, phaseErr.FallbackErr)
+	}
+	if err := paths.WriteJSON(diagnosticPath, payload); err != nil {
+		return "", err
+	}
+	relativePath := filepath.Join(".orxtr2", "current", "phases", fmt.Sprintf("%02d-%s", step, phaseCfg.Name), "diagnostic.json")
+	return fmt.Sprintf("phase %s provider failed; see %s", phaseCfg.Name, relativePath), nil
+}
+
+func phaseAttemptDiagnostic(modelCfg config.ModelConfig, runErr error) map[string]any {
+	info := map[string]any{
+		"provider": modelCfg.Provider,
+		"model":    modelCfg.Model,
+		"effort":   modelCfg.Effort,
+	}
+	if runErr == nil {
+		return info
+	}
+	var structured diagnosticProvider
+	if errors.As(runErr, &structured) {
+		for key, value := range structured.DiagnosticInfo() {
+			if strings.TrimSpace(key) == "" || value == nil {
+				continue
+			}
+			info[key] = value
+		}
+		return info
+	}
+	info["error"] = runErr.Error()
+	return info
+}
+
 func (r Runtime) failRun(paths layout.Layout, status *Status, taskState string, runErr error) error {
 	if status != nil {
 		now := r.now().Format(time.RFC3339)
@@ -921,7 +1013,7 @@ func validatePhaseResult(phaseCfg config.PhaseConfig, detail request.Detail, res
 		} else {
 			for i, criterion := range detail.DoneWhen {
 				item := result.VerifiedCriteria[i]
-				if strings.TrimSpace(item.Criterion) != strings.TrimSpace(criterion) {
+				if normalizeCriterionText(item.Criterion) != normalizeCriterionText(criterion) {
 					downgradeToPartial(fmt.Sprintf("phase %s verified_criteria[%d] text mismatch: got %q, want %q", phaseCfg.Name, i, strings.TrimSpace(item.Criterion), strings.TrimSpace(criterion)))
 				}
 				if strings.TrimSpace(result.Verdict) == "clean" {
@@ -965,6 +1057,22 @@ func validatePhaseResult(phaseCfg config.PhaseConfig, detail request.Detail, res
 	return warnings
 }
 
+// normalizeCriterionText strips inline Markdown decoration (backticks, bold,
+// italic markers) and collapses whitespace so that cosmetic differences
+// between the original done-when text and the agent's re-statement of it
+// don't trigger a verdict downgrade.
+func normalizeCriterionText(s string) string {
+	s = strings.TrimSpace(s)
+	// Strip backticks, bold (**) and italic (*/_) markers.
+	s = strings.ReplaceAll(s, "`", "")
+	s = strings.ReplaceAll(s, "**", "")
+	s = strings.ReplaceAll(s, "*", "")
+	s = strings.ReplaceAll(s, "_", "")
+	// Collapse runs of whitespace to a single space.
+	fields := strings.Fields(s)
+	return strings.Join(fields, " ")
+}
+
 func isVerificationPhaseName(name string) bool {
 	return name == "check" || isReviewPhaseName(name)
 }
@@ -975,13 +1083,6 @@ func isReviewPhaseName(name string) bool {
 
 func isFixPhaseName(name string) bool {
 	return strings.HasPrefix(name, "fix")
-}
-
-func resolveExecutionDir(root, relative string) string {
-	if strings.TrimSpace(relative) == "" {
-		return root
-	}
-	return filepath.Join(root, filepath.FromSlash(relative))
 }
 
 func optionalWorktree(info worktree.Info) *worktree.Info {

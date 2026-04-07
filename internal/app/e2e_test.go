@@ -117,7 +117,7 @@ func TestE2ECodexMiniFlow(t *testing.T) {
 	if err := json.Unmarshal(stdout.Bytes(), &statusReport); err != nil {
 		t.Fatalf("Unmarshal(show status): %v\n%s", err, stdout.String())
 	}
-	if !statusReport.CurrentRun.Present || statusReport.CurrentRun.TaskState != "done" || statusReport.ExecutionRoot != subdir || statusReport.CurrentRun.ExecutionRoot != subdir || statusReport.CurrentRun.LastResultPath == "" || statusReport.Backup.NextPath == "" {
+	if !statusReport.CurrentRun.Present || statusReport.CurrentRun.TaskState != "done" || statusReport.ExecutionRoot != root || statusReport.CurrentRun.ExecutionRoot != root || statusReport.CurrentRun.LastResultPath == "" || statusReport.Backup.NextPath == "" {
 		t.Fatalf("show status json missing done current run:\n%s", stdout.String())
 	}
 	stdout.Reset()

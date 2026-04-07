@@ -7,67 +7,147 @@ import (
 	"testing"
 )
 
-func TestPathsAndReset(t *testing.T) {
+func TestNewRunAndActivateRun(t *testing.T) {
 	root := t.TempDir()
-	l := New(root)
+	l := NewRun(root, "20260408T143022-a3f1")
 	if got := filepath.Base(l.PhaseDir(1, "plan")); got != "01-plan" {
 		t.Fatalf("phase dir = %q", got)
 	}
 	if got := filepath.Base(l.RouterDecisionPath(2)); got != "02.json" {
 		t.Fatalf("router path = %q", got)
 	}
+	if !strings.HasSuffix(l.CurrentRoot, filepath.Join(".orxtr2", "runs", "run-20260408T143022-a3f1")) {
+		t.Fatalf("current root = %q", l.CurrentRoot)
+	}
 	if err := l.EnsureRunDirs(); err != nil {
 		t.Fatalf("EnsureRunDirs: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(l.CurrentRoot, "junk.txt"), []byte("x"), 0o644); err != nil {
-		t.Fatalf("WriteFile: %v", err)
+	if err := os.WriteFile(filepath.Join(l.CurrentRoot, "status.json"), []byte("new"), 0o644); err != nil {
+		t.Fatalf("WriteFile(status): %v", err)
 	}
-	if err := l.ResetCurrent(); err != nil {
-		t.Fatalf("ResetCurrent: %v", err)
+	if err := l.ActivateRun(); err != nil {
+		t.Fatalf("ActivateRun: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(l.CurrentRoot, "junk.txt")); !os.IsNotExist(err) {
-		t.Fatalf("junk still exists: %v", err)
+	data, err := os.ReadFile(filepath.Join(root, ".orxtr2", "current", "status.json"))
+	if err != nil {
+		t.Fatalf("ReadFile(current/status): %v", err)
+	}
+	if string(data) != "new" {
+		t.Fatalf("current status = %q", string(data))
+	}
+	target, err := os.Readlink(filepath.Join(root, ".orxtr2", "current"))
+	if err != nil {
+		t.Fatalf("Readlink(current): %v", err)
+	}
+	if target != filepath.Join("runs", "run-20260408T143022-a3f1") {
+		t.Fatalf("current target = %q", target)
 	}
 }
 
-func TestPrepareNextAndPromote(t *testing.T) {
+func TestNewResolvesCurrentSymlink(t *testing.T) {
 	root := t.TempDir()
-	l := New(root)
-	if err := l.EnsureRunDirs(); err != nil {
+	run := NewRun(root, "20260408T120015-b2c7")
+	if err := run.EnsureRunDirs(); err != nil {
 		t.Fatalf("EnsureRunDirs: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(l.CurrentRoot, "status.json"), []byte("old"), 0o644); err != nil {
-		t.Fatalf("WriteFile(old): %v", err)
+	if err := os.WriteFile(run.StatusPath, []byte("ok"), 0o644); err != nil {
+		t.Fatalf("WriteFile(status): %v", err)
 	}
-	next, err := l.PrepareNext()
+	if err := run.ActivateRun(); err != nil {
+		t.Fatalf("ActivateRun: %v", err)
+	}
+	current := New(root)
+	if !samePath(current.CurrentRoot, run.CurrentRoot) {
+		t.Fatalf("current root = %q, want %q", current.CurrentRoot, run.CurrentRoot)
+	}
+	data, err := os.ReadFile(current.StatusPath)
 	if err != nil {
-		t.Fatalf("PrepareNext: %v", err)
+		t.Fatalf("ReadFile(status): %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(next.CurrentRoot, "status.json"), []byte("new"), 0o644); err != nil {
+	if string(data) != "ok" {
+		t.Fatalf("status = %q", string(data))
+	}
+}
+
+func TestActivateRunMigratesLegacyCurrentDirectory(t *testing.T) {
+	root := t.TempDir()
+	legacyCurrent := filepath.Join(root, ".orxtr2", "current")
+	if err := os.MkdirAll(legacyCurrent, 0o755); err != nil {
+		t.Fatalf("MkdirAll(current): %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(legacyCurrent, "status.json"), []byte("legacy"), 0o644); err != nil {
+		t.Fatalf("WriteFile(legacy): %v", err)
+	}
+	run := NewRun(root, "20260408T143022-a3f1")
+	if err := run.EnsureRunDirs(); err != nil {
+		t.Fatalf("EnsureRunDirs: %v", err)
+	}
+	if err := os.WriteFile(run.StatusPath, []byte("new"), 0o644); err != nil {
 		t.Fatalf("WriteFile(new): %v", err)
 	}
-	if err := l.Promote(next); err != nil {
-		t.Fatalf("Promote: %v", err)
+	if err := run.ActivateRun(); err != nil {
+		t.Fatalf("ActivateRun: %v", err)
 	}
-	data, err := os.ReadFile(filepath.Join(l.CurrentRoot, "status.json"))
+	legacyData, err := os.ReadFile(filepath.Join(root, ".orxtr2", "current.legacy", "status.json"))
 	if err != nil {
-		t.Fatalf("ReadFile: %v", err)
+		t.Fatalf("ReadFile(current.legacy/status): %v", err)
 	}
-	if string(data) != "new" {
-		t.Fatalf("promoted status = %q", string(data))
+	if string(legacyData) != "legacy" {
+		t.Fatalf("legacy status = %q", string(legacyData))
 	}
-	backupData, err := os.ReadFile(filepath.Join(root, ".orxtr2", "current.bak", "status.json"))
-	if err != nil {
-		t.Fatalf("ReadFile(backup): %v", err)
+	if _, err := os.Readlink(filepath.Join(root, ".orxtr2", "current")); err != nil {
+		t.Fatalf("current should be symlink: %v", err)
 	}
-	if string(backupData) != "old" {
-		t.Fatalf("backup status = %q", string(backupData))
+}
+
+func TestActivateRunPreservesExistingLegacyDirectory(t *testing.T) {
+	root := t.TempDir()
+	storeRoot := filepath.Join(root, ".orxtr2")
+	legacyCurrent := filepath.Join(storeRoot, "current")
+	if err := os.MkdirAll(filepath.Join(storeRoot, "current.legacy"), 0o755); err != nil {
+		t.Fatalf("MkdirAll(current.legacy): %v", err)
 	}
-	backup := l.DescribeBackup()
-	if !backup.Exists || backup.Path == "" {
+	if err := os.MkdirAll(legacyCurrent, 0o755); err != nil {
+		t.Fatalf("MkdirAll(current): %v", err)
+	}
+	run := NewRun(root, "20260408T143022-a3f1")
+	if err := run.EnsureRunDirs(); err != nil {
+		t.Fatalf("EnsureRunDirs: %v", err)
+	}
+	if err := run.ActivateRun(); err != nil {
+		t.Fatalf("ActivateRun: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(storeRoot, "current.legacy")); err != nil {
+		t.Fatalf("current.legacy missing: %v", err)
+	}
+	if _, err := os.Readlink(filepath.Join(storeRoot, "current")); err != nil {
+		t.Fatalf("current should be symlink: %v", err)
+	}
+}
+
+func TestDescribeBackupUsesPreviousRun(t *testing.T) {
+	root := t.TempDir()
+	first := NewRun(root, "20260408T120015-b2c7")
+	second := NewRun(root, "20260408T143022-a3f1")
+	for _, run := range []Layout{first, second} {
+		if err := run.EnsureRunDirs(); err != nil {
+			t.Fatalf("EnsureRunDirs(%s): %v", run.CurrentRoot, err)
+		}
+	}
+	if err := second.ActivateRun(); err != nil {
+		t.Fatalf("ActivateRun: %v", err)
+	}
+	backup := New(root).DescribeBackup()
+	if !backup.Exists {
 		t.Fatalf("backup = %+v", backup)
 	}
-	if backup.Summary == "" || backup.ReplacementPolicy == "" || backup.NextPath == "" || !containsAll(backup.ReplacementPolicy, "current.next", "promotion") {
+	if !samePath(backup.Path, first.CurrentRoot) {
+		t.Fatalf("backup path = %q, want %q", backup.Path, first.CurrentRoot)
+	}
+	if backup.NextPath != filepath.Join(root, ".orxtr2", "current") {
+		t.Fatalf("backup next path = %q", backup.NextPath)
+	}
+	if !containsAll(backup.Summary, "previous", "runs") {
 		t.Fatalf("backup summary = %q", backup.Summary)
 	}
 }
