@@ -1300,9 +1300,7 @@ func finalSchemaForPhase(phaseCfg config.PhaseConfig, hasDoneWhen bool) string {
 				"required": []string{"criterion", "met", "evidence"},
 			},
 		}
-		if isVerificationPhaseName(phaseCfg.Name) && hasDoneWhen {
-			required = append(required, "verified_criteria")
-		}
+		required = append(required, "verified_criteria")
 	}
 	if isReviewPhaseName(phaseCfg.Name) || isInspectPhaseName(phaseCfg.Name) {
 		properties["issues"] = map[string]any{
@@ -1318,9 +1316,10 @@ func finalSchemaForPhase(phaseCfg config.PhaseConfig, hasDoneWhen bool) string {
 					"excerpt":     map[string]any{"type": "string"},
 					"description": map[string]any{"type": "string"},
 				},
-				"required": []string{"id", "severity", "file", "excerpt", "description"},
+				"required": []string{"id", "severity", "file", "line", "excerpt", "description"},
 			},
 		}
+		required = append(required, "issues")
 	}
 	if isFixPhaseName(phaseCfg.Name) || isInspectPhaseName(phaseCfg.Name) {
 		properties["addressed_issues"] = map[string]any{
@@ -1336,6 +1335,7 @@ func finalSchemaForPhase(phaseCfg config.PhaseConfig, hasDoneWhen bool) string {
 				"required": []string{"id", "resolution", "description"},
 			},
 		}
+		required = append(required, "addressed_issues")
 	}
 	schema := map[string]any{
 		"type":                 "object",

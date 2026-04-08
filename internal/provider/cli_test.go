@@ -502,13 +502,31 @@ func TestPrepareCodexFilesWritesSchemaAndCleansUp(t *testing.T) {
 }
 
 func TestClassifyCLIErrorUsesFallbackRunErrorWhenStderrEmpty(t *testing.T) {
-	err := classifyCLIError("codex", errors.New("boom"), "")
+	err := classifyCLIError("codex", errors.New("boom"), "", "")
 	var diag *DiagnosticError
 	if !errors.As(err, &diag) {
 		t.Fatalf("expected DiagnosticError, got %v", err)
 	}
 	if diag.Kind != DiagnosticInvocation || diag.Detail != "boom" {
 		t.Fatalf("diag = %+v", diag)
+	}
+}
+
+func TestClassifyCLIErrorUsesCodexJSONStdoutWhenStderrEmpty(t *testing.T) {
+	stdout := strings.Join([]string{
+		`{"type":"error","message":"top-level error"}`,
+		`{"type":"turn.failed","error":{"message":"schema invalid: missing line"}}`,
+	}, "\n")
+	err := classifyCLIError("codex", errors.New("boom"), "", stdout)
+	var diag *DiagnosticError
+	if !errors.As(err, &diag) {
+		t.Fatalf("expected DiagnosticError, got %v", err)
+	}
+	if diag.Kind != DiagnosticInvocation {
+		t.Fatalf("diag.Kind = %q", diag.Kind)
+	}
+	if !strings.Contains(diag.Detail, "schema invalid: missing line") {
+		t.Fatalf("diag.Detail = %q", diag.Detail)
 	}
 }
 

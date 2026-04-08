@@ -897,16 +897,16 @@ func TestBuildPhasePromptIncludesPlanArtifactForNonPlanPhases(t *testing.T) {
 	if err := os.MkdirAll(planDir, 0o755); err != nil {
 		t.Fatalf("MkdirAll(planDir): %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(planDir, "plan.md"), []byte("## Checklist\n- P-1 ship it\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(planDir, "plan.md"), []byte("## Checklist\n- P-1 ship it\n\n## Risks\n- edge case\n"), 0o644); err != nil {
 		t.Fatalf("WriteFile(plan.md): %v", err)
 	}
 	prompt := buildPhasePrompt(request.Detail{RawRequest: "ship it"}, config.PhaseConfig{
-		Name:         "implement",
-		Purpose:      "Implement the change",
-		Instructions: "Follow the plan",
-		OutputFile:   "implement.md",
+		Name:         "review",
+		Purpose:      "Review the result",
+		Instructions: "Review the plan",
+		OutputFile:   "review.md",
 	}, Status{CompletedPhases: []string{"plan"}}, paths, "", nil)
-	for _, want := range []string{"## Plan artifact", "P-1 ship it"} {
+	for _, want := range []string{"## Plan artifact", "P-1 ship it", "edge case"} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("prompt missing %q:\n%s", want, prompt)
 		}
@@ -1084,13 +1084,15 @@ func TestFinalSchemaForPhaseAddsStructuredVerificationFields(t *testing.T) {
 
 func TestFinalSchemaForInspectPhase(t *testing.T) {
 	inspectSchema := finalSchemaForPhase(config.PhaseConfig{Name: "inspect"}, false)
-	for _, want := range []string{`"verified_criteria"`, `"issues"`, `"addressed_issues"`} {
+	for _, want := range []string{
+		`"verified_criteria"`,
+		`"issues"`,
+		`"addressed_issues"`,
+		`"required":["id","severity","file","line","excerpt","description"]`,
+	} {
 		if !strings.Contains(inspectSchema, want) {
 			t.Fatalf("inspect schema missing %q: %s", want, inspectSchema)
 		}
-	}
-	if strings.Contains(inspectSchema, `"required":["task_state","verdict","summary_md","next_action","questions","warnings","verified_criteria"]`) {
-		t.Fatalf("inspect schema should not require verified_criteria: %s", inspectSchema)
 	}
 }
 

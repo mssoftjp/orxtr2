@@ -213,7 +213,7 @@ func (CLIBroker) Run(ctx context.Context, call model.Call) (json.RawMessage, err
 		if recovered, ok := recoverCodexStructuredOutput(stdout.Bytes()); ok {
 			return recovered, nil
 		}
-		return nil, classifyCLIError(call.Provider, err, stderr.String())
+		return nil, classifyCLIError(call.Provider, err, stderr.String(), stdout.String())
 	}
 	if out, ok := readCodexResultFile(resultPath); ok {
 		return out, nil
@@ -386,8 +386,11 @@ func prepareCodexFiles(call model.Call) (string, string, string, func(), error) 
 	return schemaPath, resultPath, ioDir, cleanup, nil
 }
 
-func classifyCLIError(provider string, runErr error, stderr string) error {
+func classifyCLIError(provider string, runErr error, stderr, stdout string) error {
 	detail := strings.TrimSpace(stderr)
+	if detail == "" {
+		detail = codexErrorDetail(stdout)
+	}
 	lower := strings.ToLower(detail)
 	switch {
 	case errors.Is(runErr, context.DeadlineExceeded), strings.Contains(lower, "timed out"):
@@ -404,6 +407,31 @@ func classifyCLIError(provider string, runErr error, stderr string) error {
 		}
 		return &DiagnosticError{Provider: provider, Kind: DiagnosticInvocation, Summary: "provider command failed", Detail: detail}
 	}
+}
+
+func codexErrorDetail(stdout string) string {
+	scanner := bufio.NewScanner(strings.NewReader(stdout))
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	lastMessage := ""
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || !json.Valid([]byte(line)) {
+			continue
+		}
+		var payload map[string]any
+		if err := json.Unmarshal([]byte(line), &payload); err != nil {
+			continue
+		}
+		if msg := strings.TrimSpace(providerString(payload, "message")); msg != "" {
+			lastMessage = msg
+		}
+		if errPayload, _ := payload["error"].(map[string]any); errPayload != nil {
+			if msg := strings.TrimSpace(providerString(errPayload, "message")); msg != "" {
+				lastMessage = msg
+			}
+		}
+	}
+	return lastMessage
 }
 
 func checkClaude(ctx context.Context, commandPath string) error {
@@ -443,7 +471,7 @@ func runClaude(ctx context.Context, command string, call model.Call) (json.RawMe
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return nil, classifyCLIError(call.Provider, err, stderr.String())
+		return nil, classifyCLIError(call.Provider, err, stderr.String(), stdout.String())
 	}
 	if raw, ok := lastClaudeStructuredOutput(stdout.Bytes()); ok {
 		return raw, nil
