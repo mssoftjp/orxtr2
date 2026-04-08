@@ -172,6 +172,68 @@ func TestPrepareUsesConfiguredRootWithoutRunScopedSuffix(t *testing.T) {
 	}
 }
 
+func TestReadParsesJSONAndRejectsInvalidInput(t *testing.T) {
+	root := t.TempDir()
+	validPath := filepath.Join(root, "worktree.json")
+	if err := os.WriteFile(validPath, []byte(`{"mode":"worktree","managed_root":"/tmp/run"}`), 0o644); err != nil {
+		t.Fatalf("WriteFile(validPath): %v", err)
+	}
+	info, err := Read(validPath)
+	if err != nil {
+		t.Fatalf("Read(valid): %v", err)
+	}
+	if info.Mode != "worktree" || info.ManagedRoot != "/tmp/run" {
+		t.Fatalf("info = %+v", info)
+	}
+	invalidPath := filepath.Join(root, "invalid.json")
+	if err := os.WriteFile(invalidPath, []byte("{invalid"), 0o644); err != nil {
+		t.Fatalf("WriteFile(invalidPath): %v", err)
+	}
+	if _, err := Read(invalidPath); err == nil {
+		t.Fatal("expected invalid json error")
+	}
+}
+
+func TestPrepareFallsBackWhenWorktreeAddFails(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+	root := initGitRepo(t)
+	sourceLayout := layout.NewRun(root, "20260408T143022-a3f1")
+	if err := sourceLayout.EnsureRunDirs(); err != nil {
+		t.Fatalf("EnsureRunDirs: %v", err)
+	}
+	info, warnings, err := Prepare(context.Background(), workspace.Info{
+		Root:          root,
+		InvocationCWD: root,
+		IsGitRepo:     true,
+		RepoRoot:      root,
+		GitCommonDir:  filepath.Join(root, ".git"),
+		Head:          "deadbeef",
+	}, config.WorktreeConfig{Enabled: true, BranchPrefix: "orxtr2/"}, sourceLayout, "auto", nil, "20260408T143022-a3f1")
+	if err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	if info.Mode != "in_place" || info.ExecutionRoot != root || info.FallbackReason != "git worktree add failed" {
+		t.Fatalf("info = %+v", info)
+	}
+	if len(warnings) == 0 {
+		t.Fatal("expected warning from failed git worktree add")
+	}
+}
+
+func TestCleanupPriorSkipsNonWorktreeEntries(t *testing.T) {
+	if err := cleanupPrior(context.Background(), &Info{Mode: "in_place", ManagedRoot: "/tmp/ignored", CleanupOnNextRun: true}); err != nil {
+		t.Fatalf("cleanupPrior(in_place): %v", err)
+	}
+	if err := cleanupPrior(context.Background(), &Info{Mode: "worktree", ManagedRoot: "", CleanupOnNextRun: true}); err != nil {
+		t.Fatalf("cleanupPrior(empty root): %v", err)
+	}
+	if err := cleanupPrior(context.Background(), nil); err != nil {
+		t.Fatalf("cleanupPrior(nil): %v", err)
+	}
+}
+
 func initGitRepo(t *testing.T) string {
 	t.Helper()
 	root := t.TempDir()

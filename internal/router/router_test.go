@@ -1,10 +1,25 @@
 package router
 
 import (
+	"context"
+	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/mssoftjp/orxtr2/internal/config"
+	"github.com/mssoftjp/orxtr2/internal/model"
 )
+
+type brokerStub struct {
+	raw json.RawMessage
+	err error
+}
+
+func (b brokerStub) Check(context.Context, string) error { return nil }
+
+func (b brokerStub) Run(context.Context, model.Call) (json.RawMessage, error) {
+	return b.raw, b.err
+}
 
 func TestDeterministicFollowsEightPhaseCatalog(t *testing.T) {
 	phases := config.Default("/repo").Phases
@@ -184,4 +199,84 @@ func TestValidateUsesRunBudgets(t *testing.T) {
 	if err := Validate(Decision{Decision: "continue", NextPhase: "fix"}, phases, runs); err == nil {
 		t.Fatal("expected exhausted phase error")
 	}
+}
+
+func TestEngineDecideParsesStructuredDecision(t *testing.T) {
+	engine := Engine{
+		Broker:        brokerStub{raw: json.RawMessage(`{"decision":"continue","next_phase":"review","reason":"next","questions":[]}`)},
+		Model:         config.ModelConfig{Provider: "codex", Model: "gpt-5.4-mini", Effort: "medium"},
+		WorkspaceRoot: "/repo",
+	}
+	decision, err := engine.Decide(context.Background(), Input{LastPhase: "inspect", LastTaskState: "done", PhaseCatalog: config.Default("/repo").Phases})
+	if err != nil {
+		t.Fatalf("Decide: %v", err)
+	}
+	if decision.Decision != "continue" || decision.NextPhase != "review" {
+		t.Fatalf("decision = %+v", decision)
+	}
+}
+
+func TestValidateTerminalDecisionConstraints(t *testing.T) {
+	phases := config.Default("/repo").Phases
+	if err := Validate(Decision{Decision: "done", NextPhase: "acceptance"}, phases, map[string]int{}); err == nil {
+		t.Fatal("expected terminal next_phase validation error")
+	}
+	if err := Validate(Decision{Decision: "needs_input"}, phases, map[string]int{}); err == nil {
+		t.Fatal("expected missing reason/questions validation error")
+	}
+	if err := Validate(Decision{Decision: "blocked", Questions: []string{"Which path?"}}, phases, map[string]int{}); err != nil {
+		t.Fatalf("Validate(blocked with questions): %v", err)
+	}
+}
+
+func TestFallbackBlocksWhenDeterministicCannotContinue(t *testing.T) {
+	phases := []config.PhaseConfig{{Name: "plan", Kind: "agent", Mode: "inspect", MaxRuns: 1}}
+	decision := Fallback("plan", "done", "", phases, map[string]int{"plan": 1}, false)
+	if decision.Decision != "blocked" || decision.ReasonCode != "fallback_undetermined" || decision.Source != "fallback" {
+		t.Fatalf("fallback = %+v", decision)
+	}
+}
+
+func TestNextRunnableNonFixPhaseAfterSkipsOnlyFix(t *testing.T) {
+	phases := config.Default("/repo").Phases
+	next, ok := nextRunnableNonFixPhaseAfter("review", phases, map[string]int{})
+	if !ok || next != "inspect2" {
+		t.Fatalf("nextRunnableNonFixPhaseAfter = %q ok=%v", next, ok)
+	}
+}
+
+func TestNextRunnablePhaseAfterCleanReviewSkipsFixAndInspect(t *testing.T) {
+	phases := config.Default("/repo").Phases
+	next, ok := nextRunnablePhaseAfterCleanReview("review", phases, map[string]int{})
+	if !ok || next != "acceptance" {
+		t.Fatalf("nextRunnablePhaseAfterCleanReview = %q ok=%v", next, ok)
+	}
+}
+
+func TestBuildPromptIncludesCatalogAndBudgetSummary(t *testing.T) {
+	prompt := buildPrompt(Input{
+		DetailJSON:    `{"goal":"ship it"}`,
+		StatusJSON:    `{"task_state":"done"}`,
+		PhaseCatalog:  config.Default("/repo").Phases[:3],
+		Handoff:       "handoff body",
+		LatestResult:  `{"summary_md":"ok"}`,
+		ArtifactPaths: []string{"a.md", "b.md"},
+		GitSummary:    "main.go | 2 ++",
+		LastPhase:     "check",
+		LastTaskState: "done",
+	})
+	for _, want := range []string{
+		"default catalog is: plan -> implement -> check -> inspect -> review -> fix -> inspect2 -> acceptance",
+		"Run budget: plan x1, implement x3, check x2",
+		"Artifacts:\na.md, b.md",
+		"Catalog: plan, implement, check",
+	} {
+		if !contains(prompt, want) {
+			t.Fatalf("prompt missing %q:\n%s", want, prompt)
+		}
+	}
+}
+
+func contains(text, want string) bool {
+	return strings.Contains(text, want)
 }

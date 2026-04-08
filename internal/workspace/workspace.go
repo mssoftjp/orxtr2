@@ -24,6 +24,10 @@ func Resolve(ctx context.Context, invocationCWD string) (Info, error) {
 	if err != nil {
 		return Info{}, err
 	}
+	resolvedAbs := abs
+	if evaluated, evalErr := filepath.EvalSymlinks(abs); evalErr == nil {
+		resolvedAbs = evaluated
+	}
 	info := Info{
 		Root:          abs,
 		InvocationCWD: abs,
@@ -31,16 +35,16 @@ func Resolve(ctx context.Context, invocationCWD string) (Info, error) {
 	if _, err := exec.LookPath("git"); err != nil {
 		return info, nil
 	}
-	repoRoot, err := gitOutput(ctx, abs, "rev-parse", "--show-toplevel")
+	repoRoot, err := gitOutput(ctx, resolvedAbs, "rev-parse", "--show-toplevel")
 	if err != nil {
 		return info, nil
 	}
 	info.IsGitRepo = true
 	info.Root = repoRoot
 	info.RepoRoot = repoRoot
-	info.RelativeCWD = relativePath(repoRoot, abs)
-	info.GitCommonDir, _ = gitOutput(ctx, abs, "rev-parse", "--path-format=absolute", "--git-common-dir")
-	info.Head, _ = gitOutput(ctx, abs, "rev-parse", "HEAD")
+	info.RelativeCWD = relativePath(repoRoot, resolvedAbs)
+	info.GitCommonDir, _ = gitOutput(ctx, resolvedAbs, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	info.Head, _ = gitOutput(ctx, resolvedAbs, "rev-parse", "HEAD")
 	return info, nil
 }
 

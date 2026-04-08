@@ -465,6 +465,53 @@ func TestStatusFromErrorAndHumanStatus(t *testing.T) {
 	}
 }
 
+func TestDiagnosticErrorFormattingAndInfo(t *testing.T) {
+	err := &DiagnosticError{Provider: "codex", Kind: DiagnosticInvocation, Summary: "provider command failed", Detail: "exit status 1"}
+	if got := err.Error(); !strings.Contains(got, "codex: provider command failed") || !strings.Contains(got, "exit status 1") {
+		t.Fatalf("Error() = %q", got)
+	}
+	info := err.DiagnosticInfo()
+	if info["provider"] != "codex" || info["kind"] != string(DiagnosticInvocation) || info["detail"] != "exit status 1" {
+		t.Fatalf("DiagnosticInfo = %#v", info)
+	}
+}
+
+func TestPrepareCodexFilesWritesSchemaAndCleansUp(t *testing.T) {
+	root := t.TempDir()
+	schemaPath, resultPath, ioDir, cleanup, err := prepareCodexFiles(model.Call{
+		OutputDir:  root,
+		SchemaJSON: `{"type":"object"}`,
+	})
+	if err != nil {
+		t.Fatalf("prepareCodexFiles: %v", err)
+	}
+	if schemaPath == "" || resultPath == "" || ioDir == "" {
+		t.Fatalf("paths = %q %q %q", schemaPath, resultPath, ioDir)
+	}
+	schemaBody, err := os.ReadFile(schemaPath)
+	if err != nil {
+		t.Fatalf("ReadFile(schema): %v", err)
+	}
+	if string(schemaBody) != `{"type":"object"}` {
+		t.Fatalf("schema body = %q", string(schemaBody))
+	}
+	cleanup()
+	if _, err := os.Stat(ioDir); !os.IsNotExist(err) {
+		t.Fatalf("ioDir should be removed, stat err=%v", err)
+	}
+}
+
+func TestClassifyCLIErrorUsesFallbackRunErrorWhenStderrEmpty(t *testing.T) {
+	err := classifyCLIError("codex", errors.New("boom"), "")
+	var diag *DiagnosticError
+	if !errors.As(err, &diag) {
+		t.Fatalf("expected DiagnosticError, got %v", err)
+	}
+	if diag.Kind != DiagnosticInvocation || diag.Detail != "boom" {
+		t.Fatalf("diag = %+v", diag)
+	}
+}
+
 func containsLine(text, want string) bool {
 	for _, line := range splitLines(text) {
 		if line == want {

@@ -622,3 +622,79 @@ func TestShowStatusJSONKeepsStableCurrentRunShapeAcrossStates(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadRequestSupportsFileAndInline(t *testing.T) {
+	root := t.TempDir()
+	requestPath := filepath.Join(root, "request.md")
+	if err := os.WriteFile(requestPath, []byte("from file\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile(request.md): %v", err)
+	}
+	body, source, err := loadRequest(nil, requestPath)
+	if err != nil {
+		t.Fatalf("loadRequest(file): %v", err)
+	}
+	if body != "from file\n" || source != "file" {
+		t.Fatalf("file request = %q, %q", body, source)
+	}
+	body, source, err = loadRequest([]string{"hello", "world"}, "")
+	if err != nil {
+		t.Fatalf("loadRequest(inline): %v", err)
+	}
+	if body != "hello world" || source != "inline" {
+		t.Fatalf("inline request = %q, %q", body, source)
+	}
+	if _, _, err := loadRequest(nil, ""); err == nil {
+		t.Fatal("expected missing request error")
+	}
+}
+
+func TestPrintHelpersAndExitCode(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "detail.md")
+	if err := os.WriteFile(path, []byte("hello\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile(detail.md): %v", err)
+	}
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+	if code := printFile(&stdout, &stderr, path); code != 0 {
+		t.Fatalf("printFile code = %d stderr=%s", code, stderr.String())
+	}
+	if stdout.String() != "hello\n" {
+		t.Fatalf("printFile stdout = %q", stdout.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := printCurrentFile(&stdout, &stderr, filepath.Join(root, "missing.md"), "missing"); code != 0 {
+		t.Fatalf("printCurrentFile missing code = %d stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "missing") {
+		t.Fatalf("printCurrentFile missing stdout = %q", stdout.String())
+	}
+	for state, want := range map[string]int{"done": 0, "needs_input": 2, "blocked": 3, "retryable_error": 4, "other": 1} {
+		if got := exitCode(state); got != want {
+			t.Fatalf("exitCode(%q) = %d, want %d", state, got, want)
+		}
+	}
+	if usage() != "usage: orxtr2 <init|doctor|run|show>" {
+		t.Fatalf("usage = %q", usage())
+	}
+}
+
+func TestAppRunDispatchesUsageAndUnknownCommand(t *testing.T) {
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+	if code := Run(context.Background(), nil, &stdout, &stderr); code != 1 {
+		t.Fatalf("Run(nil) code = %d", code)
+	}
+	if !strings.Contains(stderr.String(), "usage: orxtr2") {
+		t.Fatalf("Run(nil) stderr = %q", stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := (App{}).Run(context.Background(), []string{"unknown"}, &stdout, &stderr); code != 1 {
+		t.Fatalf("Run(unknown) code = %d", code)
+	}
+	if !strings.Contains(stderr.String(), "usage: orxtr2") {
+		t.Fatalf("Run(unknown) stderr = %q", stderr.String())
+	}
+}
