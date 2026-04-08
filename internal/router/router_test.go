@@ -6,15 +6,17 @@ import (
 	"github.com/mssoftjp/orxtr2/internal/config"
 )
 
-func TestDeterministicFollowsSixPhaseCatalog(t *testing.T) {
+func TestDeterministicFollowsEightPhaseCatalog(t *testing.T) {
 	phases := config.Default("/repo").Phases
 	runs := map[string]int{}
 	cases := map[string]string{
 		"plan":      "implement",
 		"implement": "check",
-		"check":     "review",
+		"check":     "inspect",
+		"inspect":   "review",
 		"review":    "fix",
 		"fix":       "review",
+		"inspect2":  "acceptance",
 	}
 	for last, want := range cases {
 		decision, ok := Deterministic(last, "done", "", phases, runs)
@@ -51,7 +53,7 @@ func TestDeterministicRoutesCustomReviewRoundsToNearestLaterFixPhase(t *testing.
 	phases = append(phases,
 		config.PhaseConfig{Name: "review2", Kind: "agent", Mode: "inspect", MaxRuns: 2},
 		config.PhaseConfig{Name: "fix2", Kind: "agent", Mode: "mutate", MaxRuns: 2},
-		config.Default("/repo").Phases[5],
+		config.Default("/repo").Phases[7],
 	)
 
 	decision, ok := Deterministic("review2", "retryable_error", "", phases, map[string]int{})
@@ -115,7 +117,7 @@ func TestDeterministicCheckVerdictDoesNotChangeCatalogFlow(t *testing.T) {
 	phases := config.Default("/repo").Phases
 	for _, verdict := range []string{"clean", "issues_found", "partial", ""} {
 		decision, ok := Deterministic("check", "done", verdict, phases, map[string]int{})
-		if !ok || decision.Decision != "continue" || decision.NextPhase != "review" {
+		if !ok || decision.Decision != "continue" || decision.NextPhase != "inspect" {
 			t.Fatalf("check verdict %q = %+v ok=%v", verdict, decision, ok)
 		}
 	}
@@ -141,10 +143,10 @@ func TestDeterministicFixReturnsToReviewWhenBudgetRemains(t *testing.T) {
 	}
 }
 
-func TestDeterministicFixContinuesToAcceptanceWhenReviewBudgetIsExhausted(t *testing.T) {
+func TestDeterministicFixContinuesToInspect2WhenReviewBudgetIsExhausted(t *testing.T) {
 	phases := config.Default("/repo").Phases
 	decision, ok := Deterministic("fix", "done", "", phases, map[string]int{"review": 2, "fix": 1})
-	if !ok || decision.Decision != "continue" || decision.NextPhase != "acceptance" || decision.ReasonCode != "catalog_next_phase" {
+	if !ok || decision.Decision != "continue" || decision.NextPhase != "inspect2" || decision.ReasonCode != "catalog_next_phase" {
 		t.Fatalf("fix exhausted review decision = %+v ok=%v", decision, ok)
 	}
 }
@@ -156,11 +158,20 @@ func TestDeterministicFixDoesNotJumpToOlderReviewWhenNearestReviewIsExhausted(t 
 		{Name: "fix", Kind: "agent", Mode: "mutate", MaxRuns: 2},
 		{Name: "review2", Kind: "agent", Mode: "inspect", MaxRuns: 2},
 		{Name: "fix2", Kind: "agent", Mode: "mutate", MaxRuns: 2},
+		{Name: "inspect2", Kind: "agent", Mode: "mutate", MaxRuns: 1},
 		{Name: "acceptance", Kind: "command", Mode: "command", MaxRuns: 1},
 	}
 	decision, ok := Deterministic("fix2", "done", "", phases, map[string]int{"review": 1, "review2": 2, "fix2": 1})
-	if !ok || decision.Decision != "continue" || decision.NextPhase != "acceptance" || decision.ReasonCode != "catalog_next_phase" {
+	if !ok || decision.Decision != "continue" || decision.NextPhase != "inspect2" || decision.ReasonCode != "catalog_next_phase" {
 		t.Fatalf("fix2 decision = %+v ok=%v", decision, ok)
+	}
+}
+
+func TestDeterministicInspectRetryableErrorDoesNotRouteToFix(t *testing.T) {
+	phases := config.Default("/repo").Phases
+	decision, ok := Deterministic("inspect", "retryable_error", "", phases, map[string]int{})
+	if !ok || decision.Decision != "retryable_error" || decision.ReasonCode != "terminal_retryable_error" {
+		t.Fatalf("inspect retryable_error = %+v ok=%v", decision, ok)
 	}
 }
 

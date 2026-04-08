@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-func TestDefaultUsesSixPhaseCatalog(t *testing.T) {
+func TestDefaultUsesEightPhaseCatalog(t *testing.T) {
 	root := t.TempDir()
 	if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte("module example.com/test\n\ngo 1.24.0\n"), 0o644); err != nil {
 		t.Fatalf("WriteFile(go.mod): %v", err)
@@ -21,7 +21,7 @@ func TestDefaultUsesSixPhaseCatalog(t *testing.T) {
 	if cfg.DefaultProvider != "codex" {
 		t.Fatalf("default provider = %q", cfg.DefaultProvider)
 	}
-	wantNames := []string{"plan", "implement", "check", "review", "fix", "acceptance"}
+	wantNames := []string{"plan", "implement", "check", "inspect", "review", "fix", "inspect2", "acceptance"}
 	if got := phaseNames(cfg.Phases); !reflect.DeepEqual(got, wantNames) {
 		t.Fatalf("phase names = %#v", got)
 	}
@@ -34,11 +34,17 @@ func TestDefaultUsesSixPhaseCatalog(t *testing.T) {
 	if cfg.Phases[2].TimeoutSeconds != 0 {
 		t.Fatalf("check timeout = %d", cfg.Phases[2].TimeoutSeconds)
 	}
-	if cfg.Phases[3].Fallback == nil {
-		t.Fatalf("review fallback missing: review=%+v", cfg.Phases[3])
+	if cfg.Phases[3].Mode != "mutate" || cfg.Phases[3].Model != "gpt-5.4-mini" {
+		t.Fatalf("inspect = %+v", cfg.Phases[3])
 	}
-	if !strings.Contains(cfg.Phases[2].Instructions, `Return verdict clean`) || !strings.Contains(cfg.Phases[3].Instructions, `Return verdict clean`) {
-		t.Fatalf("expected verdict instructions in check/review phases: check=%q review=%q", cfg.Phases[2].Instructions, cfg.Phases[3].Instructions)
+	if cfg.Phases[4].Fallback == nil {
+		t.Fatalf("review fallback missing: review=%+v", cfg.Phases[4])
+	}
+	if cfg.Phases[6].Mode != "mutate" || cfg.Phases[6].Model != "gpt-5.4-mini" {
+		t.Fatalf("inspect2 = %+v", cfg.Phases[6])
+	}
+	if !strings.Contains(cfg.Phases[2].Instructions, "verified_criteria") || !strings.Contains(cfg.Phases[4].Instructions, "R-1, R-2") {
+		t.Fatalf("expected updated instructions in check/review phases: check=%q review=%q", cfg.Phases[2].Instructions, cfg.Phases[4].Instructions)
 	}
 	if got := cfg.Acceptance.Commands; len(got) != 2 || got[0] != "go test ./..." || got[1] != goBuildAcceptanceCommand("./cmd/orxtr2") {
 		t.Fatalf("acceptance commands = %#v", got)

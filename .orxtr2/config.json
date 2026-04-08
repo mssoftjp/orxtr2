@@ -35,8 +35,8 @@
         "model": "gpt-5.4",
         "effort": "high"
       },
-      "purpose": "Shape the approach",
-      "instructions": "Review the request, constraints, target files, and verification needs. Produce an execution plan that matches the original requirement intent.",
+      "purpose": "Shape the approach and produce a verifiable checklist",
+      "instructions": "Analyze the request, codebase structure, constraints, and verification needs. Produce a plan with these required sections:\n## Checklist - numbered items (P-1, P-2, ...) covering every deliverable and verification need. Later phases will verify against these IDs.\n## Target files - files to create or modify, with rationale for each.\n## Verification - how to confirm each checklist item is done (test, build, manual check, etc.).\n## Risks - assumptions or ambiguities that could derail implementation.",
       "output_file": "plan.md",
       "max_runs": 1
     },
@@ -48,7 +48,7 @@
       "model": "gpt-5.4",
       "effort": "medium",
       "purpose": "Implement the change",
-      "instructions": "Implement the requested behavior, update docs and tests as needed, and summarize the concrete changes.",
+      "instructions": "Follow the plan artifact. For each checklist item (P-1, P-2, ...), implement the change and note which items you addressed in your summary. If you deviate from the plan, explain why. Do not skip checklist items silently. Update tests to cover the changes.",
       "output_file": "implement.md",
       "max_runs": 3
     },
@@ -59,10 +59,22 @@
       "provider": "codex",
       "model": "gpt-5.4-mini",
       "effort": "medium",
-      "purpose": "Run a lightweight verification pass",
-      "instructions": "Perform a lightweight verification pass, focusing on obvious defects, missing updates, and whether the change is ready for deeper review. Return verdict clean if no actionable issues were found, issues_found if actionable problems exist, or partial if the inspection is incomplete or uncertain.",
+      "purpose": "Lightweight verification against plan",
+      "instructions": "Verify the implementation against the plan checklist. For each checklist item (P-1, P-2, ...), confirm: (1) the change exists in the working tree, (2) no obvious defect (compilation error, syntax error, broken import), (3) tests cover the change if the plan requires it. Report each item individually in verified_criteria. Do not assess code quality or design - that is the review phase's job.",
       "output_file": "check.md",
       "max_runs": 2
+    },
+    {
+      "name": "inspect",
+      "kind": "agent",
+      "mode": "mutate",
+      "provider": "codex",
+      "model": "gpt-5.4-mini",
+      "effort": "medium",
+      "purpose": "Supplement gaps left by the prior phase",
+      "instructions": "Compare the output of the prior phase against the plan checklist and any outstanding review issues. For each plan item (P-1, P-2, ...) or review issue (R-1, R-2, ...) not yet addressed: verify or fix it directly. If a gap requires code changes, make them. Never return blocked or needs_input - always produce output and move forward. In your summary, list what you supplemented and what was already covered.",
+      "output_file": "inspect.md",
+      "max_runs": 1
     },
     {
       "name": "review",
@@ -76,8 +88,8 @@
         "model": "gpt-5.4",
         "effort": "high"
       },
-      "purpose": "Review the result",
-      "instructions": "Review the current changes with a bug, regression, and missing-test focus. Keep it concise and actionable. Return verdict clean if no actionable issues were found, issues_found if actionable problems exist, or partial if the inspection is incomplete or uncertain.",
+      "purpose": "Review for correctness, completeness, and risk",
+      "instructions": "Review the implementation for correctness, completeness, and risk. (1) Verify against plan checklist items - flag any that are unaddressed or incorrectly implemented. (2) Check for bugs, regressions, edge cases, and missing error handling. (3) Check test coverage against the plan's verification section. For each issue, assign a stable ID (R-1, R-2, ...), severity, file location, and description. Focus on what is wrong or missing, not style preferences. If you cannot execute tests, state what you verified by reading and what remains unverified.",
       "output_file": "review.md",
       "max_runs": 2
     },
@@ -89,9 +101,21 @@
       "model": "gpt-5.4",
       "effort": "medium",
       "purpose": "Address review findings",
-      "instructions": "Address issues found during check or review, update verification as needed, and summarize what changed.",
+      "instructions": "Address every issue from the prior review phase. For each issue ID (R-1, R-2, ...), either fix it and explain the change, or explain why it is not actionable (false positive, out of scope, etc.). Every issue ID must appear in addressed_issues - none may be silently skipped. After fixing, run available verification (tests, build) to confirm no regressions.",
       "output_file": "fix.md",
       "max_runs": 2
+    },
+    {
+      "name": "inspect2",
+      "kind": "agent",
+      "mode": "mutate",
+      "provider": "codex",
+      "model": "gpt-5.4-mini",
+      "effort": "medium",
+      "purpose": "Supplement gaps left by the prior phase",
+      "instructions": "Compare the output of the prior phase against the plan checklist and any outstanding review issues. For each plan item (P-1, P-2, ...) or review issue (R-1, R-2, ...) not yet addressed: verify or fix it directly. If a gap requires code changes, make them. Never return blocked or needs_input - always produce output and move forward. In your summary, list what you supplemented and what was already covered.",
+      "output_file": "inspect2.md",
+      "max_runs": 1
     },
     {
       "name": "acceptance",

@@ -137,7 +137,7 @@ func Deterministic(lastPhase string, lastTaskState string, lastVerdict string, p
 		phase, _ := findPhase(phases, lastPhase)
 		switch strings.TrimSpace(lastVerdict) {
 		case "clean":
-			if next, ok := nextRunnableNonFixPhaseAfter(lastPhase, phases, runs); ok {
+			if next, ok := nextRunnablePhaseAfterCleanReview(lastPhase, phases, runs); ok {
 				return Decision{
 					Decision:   "continue",
 					NextPhase:  next,
@@ -201,7 +201,7 @@ func Deterministic(lastPhase string, lastTaskState string, lastVerdict string, p
 		return Decision{
 			Decision:   "continue",
 			NextPhase:  next,
-			Reason:     "continue with the next phase in the standard plan-implement-check-review-fix-acceptance flow",
+			Reason:     "continue with the next phase in the standard plan-implement-check-inspect-review-fix-inspect2-acceptance flow",
 			ReasonCode: "catalog_next_phase",
 		}, true
 	}
@@ -257,6 +257,16 @@ func nextRunnableNonFixPhaseAfter(after string, phases []config.PhaseConfig, run
 	})
 }
 
+func nextRunnablePhaseAfterCleanReview(after string, phases []config.PhaseConfig, runs map[string]int) (string, bool) {
+	return nextRunnablePhaseAfterMatching(phases, runs, after, func(phase config.PhaseConfig) bool {
+		return !shouldSkipAfterCleanReview(phase)
+	})
+}
+
+func shouldSkipAfterCleanReview(phase config.PhaseConfig) bool {
+	return isFixPhase(phase) || strings.HasPrefix(phase.Name, "inspect")
+}
+
 func previousRunnablePhaseBeforeMatching(phases []config.PhaseConfig, runs map[string]int, before string, match func(config.PhaseConfig) bool) (string, bool) {
 	beforeIndex := -1
 	for i, phase := range phases {
@@ -292,7 +302,7 @@ func isFixPhase(phase config.PhaseConfig) bool {
 func buildPrompt(input Input) string {
 	return strings.TrimSpace(fmt.Sprintf(
 		"Decide the next phase only when the normal policy is insufficient.\n"+
-			"Prefer the configured catalog. The default catalog is: plan -> implement -> check -> review -> fix -> acceptance.\n"+
+			"Prefer the configured catalog. The default catalog is: plan -> implement -> check -> inspect -> review -> fix -> inspect2 -> acceptance.\n"+
 			"When check or a review phase reports a retryable insufficiency, the nearest later fix phase is usually the clearest recovery path.\n"+
 			"Terminal states from a phase should usually stay terminal unless acceptance failed and rerunning implement is the clearest recovery path.\n"+
 			"Use continue only when another phase should run now. Preserve user questions when the phase needs input.\n\n"+

@@ -50,6 +50,7 @@ func TestE2ECodexMiniFlow(t *testing.T) {
 	if err := os.WriteFile(configPath, append(data, '\n'), 0o644); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
+	initGitRepoForE2E(t, root)
 
 	oldwd, _ := os.Getwd()
 	t.Cleanup(func() { _ = os.Chdir(oldwd) })
@@ -65,13 +66,31 @@ func TestE2ECodexMiniFlow(t *testing.T) {
 		t.Fatalf("run exit = %d stdout=%s stderr=%s", exit, stdout.String(), stderr.String())
 	}
 
-	implementPath := filepath.Join(root, ".orxtr2", "current", "phases", "03-implement", "implement.md")
+	implementPath := currentPhaseArtifactPath(t, root, "implement", "implement.md")
 	body, err := os.ReadFile(implementPath)
 	if err != nil {
 		t.Fatalf("ReadFile(%s): %v", implementPath, err)
 	}
 	if !strings.Contains(string(body), "implement") {
 		t.Fatalf("implement artifact missing expected content:\n%s", string(body))
+	}
+	inspectPath := currentPhaseArtifactPath(t, root, "inspect", "inspect.md")
+	inspectBody, err := os.ReadFile(inspectPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", inspectPath, err)
+	}
+	if !strings.Contains(string(inspectBody), "inspect") {
+		t.Fatalf("inspect artifact missing expected content:\n%s", string(inspectBody))
+	}
+	inspectPromptPath := currentPhaseArtifactPath(t, root, "inspect", "prompt.md")
+	inspectPrompt, err := os.ReadFile(inspectPromptPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", inspectPromptPath, err)
+	}
+	for _, want := range []string{"## Plan artifact", "## Prior phase output"} {
+		if !strings.Contains(string(inspectPrompt), want) {
+			t.Fatalf("inspect prompt missing %q:\n%s", want, string(inspectPrompt))
+		}
 	}
 	statusPath := filepath.Join(root, ".orxtr2", "current", "status.json")
 	statusBody, err := os.ReadFile(statusPath)
@@ -87,7 +106,12 @@ func TestE2ECodexMiniFlow(t *testing.T) {
 	if status.TaskState != "done" {
 		t.Fatalf("status task_state = %q\nstdout=%s\nstderr=%s", status.TaskState, stdout.String(), stderr.String())
 	}
-	acceptancePath := filepath.Join(root, ".orxtr2", "current", "phases", "06-acceptance", "acceptance.md")
+	if matches, err := filepath.Glob(filepath.Join(root, ".orxtr2", "current", "phases", "*-inspect2")); err != nil {
+		t.Fatalf("Glob(inspect2): %v", err)
+	} else if len(matches) != 0 {
+		t.Fatalf("inspect2 should be skipped on clean review, found %#v", matches)
+	}
+	acceptancePath := currentPhaseArtifactPath(t, root, "acceptance", "acceptance.md")
 	acceptanceBody, err := os.ReadFile(acceptancePath)
 	if err != nil {
 		t.Fatalf("missing acceptance artifact: %v", err)
@@ -144,6 +168,23 @@ func TestE2ECodexMiniFlow(t *testing.T) {
 	}
 }
 
+func currentPhaseArtifactPath(t *testing.T, root, phaseName, artifactName string) string {
+	t.Helper()
+	matches, err := filepath.Glob(filepath.Join(root, ".orxtr2", "current", "phases", "*-"+phaseName))
+	if err != nil {
+		t.Fatalf("Glob(%s): %v", phaseName, err)
+	}
+	if len(matches) == 0 {
+		t.Fatalf("no current phase directory for %s", phaseName)
+	}
+	phaseDir := matches[len(matches)-1]
+	path := filepath.Join(phaseDir, artifactName)
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("missing %s artifact %s: %v", phaseName, path, err)
+	}
+	return path
+}
+
 func writeTestFile(t *testing.T, path string, body string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
@@ -151,5 +192,23 @@ func writeTestFile(t *testing.T, path string, body string) {
 	}
 	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
 		t.Fatalf("WriteFile: %v", err)
+	}
+}
+
+func initGitRepoForE2E(t *testing.T, root string) {
+	t.Helper()
+	for _, args := range [][]string{
+		{"init"},
+		{"config", "user.email", "e2e@example.com"},
+		{"config", "user.name", "orxtr2 e2e"},
+		{"add", "."},
+		{"commit", "-m", "init"},
+	} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = root
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %s: %v\n%s", strings.Join(args, " "), err, string(out))
+		}
 	}
 }

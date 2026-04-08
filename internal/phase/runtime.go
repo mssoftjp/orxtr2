@@ -529,6 +529,8 @@ type acceptanceCommandResult struct {
 	ExitCode int
 }
 
+const maxPromptArtifactBytes = 8 * 1024
+
 func acceptanceSummary(taskState, executionRoot string, results []acceptanceCommandResult) string {
 	if len(results) == 0 {
 		return fmt.Sprintf("Acceptance was not run automatically because no acceptance commands were configured for %s.", executionRoot)
@@ -625,11 +627,18 @@ func buildPhasePrompt(detail request.Detail, phaseCfg config.PhaseConfig, status
 		}
 	}
 	sections = append(sections, "", "## Raw request", detail.RawRequest)
+	if phaseCfg.Name != "plan" {
+		planContent := readPriorArtifact(paths, status, "plan.md")
+		if planContent != "" {
+			sections = append(sections, "", "## Plan artifact", planContent)
+		}
+	}
 	if strings.TrimSpace(workingTreeSummary) != "" {
 		sections = append(sections, "", "## Working tree changes", "```text", workingTreeSummary, "```")
 	}
 	if isVerificationPhaseName(phaseCfg.Name) && len(detail.DoneWhen) > 0 {
 		sections = append(sections, "", "## Verification contract",
+			"- Cross-check the plan checklist IDs and the Done when criteria together.",
 			"- Evaluate every Done when item individually.",
 			"- Return verified_criteria in the same order and with the exact criterion text from Done when.",
 			"- Each verified_criteria entry must include concrete evidence.",
@@ -649,6 +658,77 @@ func buildPhasePrompt(detail request.Detail, phaseCfg config.PhaseConfig, status
 			prettyJSON(latestReview.Result.Issues),
 			"```",
 		)
+	}
+	if isReviewPhaseName(phaseCfg.Name) {
+		priorInspectName := lastCompletedInspectPhase(status)
+		if priorInspectName != "" {
+			outputFile := inspectOutputFileName(priorInspectName)
+			if outputFile != "" {
+				if inspectArtifact, err := readArtifactForPhase(paths, status, priorInspectName, outputFile); err == nil && inspectArtifact != "" {
+					sections = append(sections, "", "## Prior inspect artifact", inspectArtifact)
+				}
+			}
+			if inspectResult, err := readPhaseResult(paths, status, priorInspectName); err == nil {
+				sections = append(sections, "", "## Prior inspect output",
+					fmt.Sprintf("Phase: %s", priorInspectName),
+					fmt.Sprintf("Summary: %s", firstNonEmpty(strings.TrimSpace(inspectResult.SummaryMD), "none")),
+					fmt.Sprintf("Verdict: %s", firstNonEmpty(inspectResult.Verdict, "none")),
+				)
+				if len(inspectResult.VerifiedCriteria) > 0 {
+					sections = append(sections, "", "### Inspect verified criteria",
+						"```json",
+						prettyJSON(inspectResult.VerifiedCriteria),
+						"```",
+					)
+				}
+				if len(inspectResult.Issues) > 0 {
+					sections = append(sections, "", "### Inspect issues",
+						"```json",
+						prettyJSON(inspectResult.Issues),
+						"```",
+					)
+				}
+				if len(inspectResult.AddressedIssues) > 0 {
+					sections = append(sections, "", "### Inspect addressed issues",
+						"```json",
+						prettyJSON(inspectResult.AddressedIssues),
+						"```",
+					)
+				}
+			}
+		}
+	}
+	if isInspectPhaseName(phaseCfg.Name) {
+		priorPhaseName := lastCompletedPhase(status)
+		if priorPhaseName != "" {
+			if priorResult, err := readPhaseResult(paths, status, priorPhaseName); err == nil {
+				sections = append(sections, "", "## Prior phase output",
+					fmt.Sprintf("Phase: %s", priorPhaseName),
+					fmt.Sprintf("Verdict: %s", firstNonEmpty(priorResult.Verdict, "none")),
+				)
+				if len(priorResult.VerifiedCriteria) > 0 {
+					sections = append(sections, "", "### Verified criteria so far",
+						"```json",
+						prettyJSON(priorResult.VerifiedCriteria),
+						"```",
+					)
+				}
+				if len(priorResult.Issues) > 0 {
+					sections = append(sections, "", "### Outstanding issues",
+						"```json",
+						prettyJSON(priorResult.Issues),
+						"```",
+					)
+				}
+				if len(priorResult.AddressedIssues) > 0 {
+					sections = append(sections, "", "### Addressed issues",
+						"```json",
+						prettyJSON(priorResult.AddressedIssues),
+						"```",
+					)
+				}
+			}
+		}
 	}
 	sections = append(sections, "")
 	sections = append(sections, fmt.Sprintf("Status path: %s", paths.StatusPath))
@@ -713,6 +793,83 @@ func prettyJSON(value any) string {
 	return string(data)
 }
 
+func readPriorArtifact(paths layout.Layout, status Status, artifactName string) string {
+	for i := len(status.CompletedPhases) - 1; i >= 0; i-- {
+		phaseName := status.CompletedPhases[i]
+		if body, err := readArtifactForPhase(paths, status, phaseName, artifactName); err == nil {
+			return body
+		}
+	}
+	return ""
+}
+
+func lastCompletedPhase(status Status) string {
+	if len(status.CompletedPhases) == 0 {
+		return ""
+	}
+	return status.CompletedPhases[len(status.CompletedPhases)-1]
+}
+
+func lastCompletedInspectPhase(status Status) string {
+	name := lastCompletedPhase(status)
+	if !isInspectPhaseName(name) {
+		return ""
+	}
+	return name
+}
+
+func inspectOutputFileName(phaseName string) string {
+	switch phaseName {
+	case "inspect":
+		return "inspect.md"
+	case "inspect2":
+		return "inspect2.md"
+	default:
+		return ""
+	}
+}
+
+func readArtifactForPhase(paths layout.Layout, status Status, phaseName, artifactName string) (string, error) {
+	for i := len(status.CompletedPhases) - 1; i >= 0; i-- {
+		if status.CompletedPhases[i] != phaseName {
+			continue
+		}
+		artifactPath := filepath.Join(paths.PhaseDir(i+1, phaseName), artifactName)
+		data, err := os.ReadFile(artifactPath)
+		if err != nil {
+			return "", err
+		}
+		return truncatePromptArtifact(string(data)), nil
+	}
+	return "", fmt.Errorf("artifact %q not found for phase %q", artifactName, phaseName)
+}
+
+func readPhaseResult(paths layout.Layout, status Status, phaseName string) (FinalResult, error) {
+	for i := len(status.CompletedPhases) - 1; i >= 0; i-- {
+		if status.CompletedPhases[i] != phaseName {
+			continue
+		}
+		resultPath := filepath.Join(paths.PhaseDir(i+1, phaseName), "result.json")
+		data, err := os.ReadFile(resultPath)
+		if err != nil {
+			return FinalResult{}, err
+		}
+		var result FinalResult
+		if err := json.Unmarshal(data, &result); err != nil {
+			return FinalResult{}, err
+		}
+		return result, nil
+	}
+	return FinalResult{}, fmt.Errorf("phase result not found for %q", phaseName)
+}
+
+func truncatePromptArtifact(body string) string {
+	if len(body) <= maxPromptArtifactBytes {
+		return body
+	}
+	return body[:maxPromptArtifactBytes] + "\n...(truncated)"
+}
+
 func latestReviewContext(paths layout.Layout, status Status) (*priorReviewContext, error) {
 	if len(status.CompletedPhases) == 0 {
 		return nil, nil
@@ -735,6 +892,9 @@ func latestReviewContext(paths layout.Layout, status Status) (*priorReviewContex
 }
 
 func materializeArtifacts(phaseDir, outputFile, fallbackBody string, artifacts map[string]string) ([]string, error) {
+	if err := os.MkdirAll(phaseDir, 0o755); err != nil {
+		return nil, err
+	}
 	keys := make([]string, 0, len(artifacts))
 	for name := range artifacts {
 		keys = append(keys, name)
@@ -1077,6 +1237,10 @@ func isVerificationPhaseName(name string) bool {
 	return name == "check" || isReviewPhaseName(name)
 }
 
+func isInspectPhaseName(name string) bool {
+	return strings.HasPrefix(name, "inspect")
+}
+
 func isReviewPhaseName(name string) bool {
 	return strings.HasPrefix(name, "review")
 }
@@ -1122,7 +1286,7 @@ func finalSchemaForPhase(phaseCfg config.PhaseConfig, hasDoneWhen bool) string {
 		"artifacts":   map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}},
 	}
 	required := []string{"task_state", "verdict", "summary_md", "next_action", "questions", "warnings"}
-	if isVerificationPhaseName(phaseCfg.Name) && hasDoneWhen {
+	if (isVerificationPhaseName(phaseCfg.Name) && hasDoneWhen) || isInspectPhaseName(phaseCfg.Name) {
 		properties["verified_criteria"] = map[string]any{
 			"type": "array",
 			"items": map[string]any{
@@ -1136,9 +1300,11 @@ func finalSchemaForPhase(phaseCfg config.PhaseConfig, hasDoneWhen bool) string {
 				"required": []string{"criterion", "met", "evidence"},
 			},
 		}
-		required = append(required, "verified_criteria")
+		if isVerificationPhaseName(phaseCfg.Name) && hasDoneWhen {
+			required = append(required, "verified_criteria")
+		}
 	}
-	if isReviewPhaseName(phaseCfg.Name) {
+	if isReviewPhaseName(phaseCfg.Name) || isInspectPhaseName(phaseCfg.Name) {
 		properties["issues"] = map[string]any{
 			"type": "array",
 			"items": map[string]any{
@@ -1156,7 +1322,7 @@ func finalSchemaForPhase(phaseCfg config.PhaseConfig, hasDoneWhen bool) string {
 			},
 		}
 	}
-	if isFixPhaseName(phaseCfg.Name) {
+	if isFixPhaseName(phaseCfg.Name) || isInspectPhaseName(phaseCfg.Name) {
 		properties["addressed_issues"] = map[string]any{
 			"type": "array",
 			"items": map[string]any{

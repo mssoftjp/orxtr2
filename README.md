@@ -43,7 +43,7 @@ make install
 The default phase catalog is:
 
 ```text
-plan -> implement -> check -> review -> fix -> acceptance
+plan -> implement -> check -> inspect -> review -> fix -> inspect2 -> acceptance
 ```
 
 Each phase also supports optional `timeout_seconds`; `0` keeps the current no-timeout behavior.
@@ -55,16 +55,20 @@ Default provider policy:
 | `plan` | agent / inspect | `claude-opus-4-6 high` | `codex gpt-5.4 high` |
 | `implement` | agent / mutate | `codex gpt-5.4 medium` | none |
 | `check` | agent / inspect | `codex gpt-5.4-mini medium` | none |
+| `inspect` | agent / mutate | `codex gpt-5.4-mini medium` | none |
 | `review` | agent / inspect | `claude-opus-4-6 high` | `codex gpt-5.4 high` |
 | `fix` | agent / mutate | `codex gpt-5.4 medium` | none |
+| `inspect2` | agent / mutate | `codex gpt-5.4-mini medium` | none |
 | `acceptance` | command | configured shell commands | none |
 
 Deterministic routing rules:
 
-- normal path: `plan -> implement -> check -> review -> fix -> acceptance`
+- normal path: `plan -> implement -> check -> inspect -> review -> fix -> inspect2 -> acceptance`
 - `check` or `review` with retryable insufficiency routes to `fix`
-- `review` with `clean` skips `fix` when a later non-fix phase is available
+- `inspect` supplements gaps left by `check` before `review`
+- `review` with `clean` skips both `fix` and `inspect2` and continues to `acceptance`
 - `fix` reruns the nearest earlier `review*` while that review still has budget
+- `inspect2` is only meaningful after `fix` and runs before `acceptance` on the post-fix path
 - a final `review` pass with `issues_found` blocks instead of chaining into another unchecked acceptance path
 - acceptance failure retries from `implement` while its run budget remains
 
@@ -138,8 +142,16 @@ Each workspace allows one active `orxtr2 run` at a time. Use a separate clone if
           prompt.md
           result.json
           implement.md
+        03-check/
+          prompt.md
+          result.json
+          check.md
+        04-inspect/
+          prompt.md
+          result.json
+          inspect.md
         ...
-        06-acceptance/
+        NN-acceptance/
           prompt.md
           result.json
           acceptance.md
@@ -162,7 +174,7 @@ If `worktree.root` is explicitly configured, that fixed path is used as-is and r
 
 If an agent phase fails before returning structured output, `orxtr2` writes `.orxtr2/current/phases/<nn>-<phase>/diagnostic.json` with provider/model/effort and any available structured diagnostic details from the provider error.
 
-For `check`, `review`, and `fix`, each phase `result.json` may also contain structured verification data such as `verified_criteria`, `issues`, and `addressed_issues`. These are internal runtime artifacts; the documented CLI JSON surfaces remain unchanged.
+For `check`, `inspect`, `review`, and `fix`, each phase `result.json` may also contain structured verification data such as `verified_criteria`, `issues`, and `addressed_issues`. These are internal runtime artifacts; the documented CLI JSON surfaces remain unchanged.
 
 ## Request Handling And Observability
 
@@ -181,6 +193,8 @@ Stable JSON surfaces:
 - `show status --json` always includes `version`, `config_source`, `current_run`, `worktree`, and `backup`
 - `show router --json` always includes `version`, `path`, and `router.present`, plus routing details when a decision exists
 - `current_run.run_state` may be `running`, `interrupted`, or `finished`
+
+All non-plan phases receive the latest `plan.md` artifact. Inspect phases also receive the immediate prior phase result so they can verify or supplement missing checklist coverage before handing off to `review`. Review phases receive the latest prior `inspect.md` or `inspect2.md` artifact, plus that inspect phase's structured result, when the immediately preceding completed phase was an inspect phase.
 
 Inspect phases receive `git diff --stat`, and `check` / `review` also receive a bounded code diff so review decisions are based on concrete changes rather than summary-only context.
 
@@ -219,7 +233,7 @@ Optional real Codex smoke path:
 ORXTR2_E2E_CODEX=1 go test ./internal/app -run TestE2ECodexMiniFlow -count=1
 ```
 
-That smoke test is opt-in, requires working Codex credentials, runs with `--worktree off` in a temp repo, and verifies the final task state, router output, file mutation, acceptance scope, and JSON status/router surfaces.
+That smoke test is opt-in, requires working Codex credentials, runs with `--worktree off` in a temp repo, and verifies the final task state, router output, file mutation, acceptance scope, inspect artifact generation, inspect prompt context injection, clean-review `inspect2` skipping, and JSON status/router surfaces.
 
 ## Release
 

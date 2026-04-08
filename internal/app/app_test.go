@@ -99,7 +99,7 @@ func TestDoctorPrefersPrimaryCodexProvider(t *testing.T) {
 		"provider[codex]: ready",
 		"provider[claude]:",
 		"phase[plan]: claude/claude-opus-4-6/high fallback=codex/gpt-5.4/high selected=codex resolution=fallback_ready",
-		"flow: plan -> implement -> check -> review -> fix -> acceptance",
+		"flow: plan -> implement -> check -> inspect -> review -> fix -> inspect2 -> acceptance",
 		"current_run: none (",
 		"backup: no backup snapshot present",
 	} {
