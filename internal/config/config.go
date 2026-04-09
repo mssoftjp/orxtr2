@@ -44,8 +44,9 @@ type WorktreeConfig struct {
 }
 
 type AcceptanceConfig struct {
-	Commands  []string `json:"commands"`
-	Heuristic string   `json:"heuristic,omitempty"`
+	Commands           []string `json:"commands"`
+	Heuristic          string   `json:"heuristic,omitempty"`
+	CommandsConfigured bool     `json:"-"`
 }
 
 type Config struct {
@@ -82,11 +83,31 @@ func Default(workspaceRoot string) Config {
 			BranchPrefix: "orxtr2/",
 		},
 		Acceptance: AcceptanceConfig{
-			Commands:  detectAcceptanceCommands(workspaceRoot),
-			Heuristic: detectAcceptanceHeuristic(workspaceRoot),
+			Commands:           detectAcceptanceCommands(workspaceRoot),
+			Heuristic:          detectAcceptanceHeuristic(workspaceRoot),
+			CommandsConfigured: true,
 		},
 		Phases: defaultPhases(),
 	}
+}
+
+func (a *AcceptanceConfig) UnmarshalJSON(data []byte) error {
+	type rawAcceptanceConfig struct {
+		Commands  []string `json:"commands"`
+		Heuristic string   `json:"heuristic,omitempty"`
+	}
+	var aux rawAcceptanceConfig
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	var presence map[string]json.RawMessage
+	if err := json.Unmarshal(data, &presence); err != nil {
+		return err
+	}
+	a.Commands = aux.Commands
+	a.Heuristic = aux.Heuristic
+	_, a.CommandsConfigured = presence["commands"]
+	return nil
 }
 
 func defaultPhases() []PhaseConfig {
@@ -331,8 +352,9 @@ func applyDefaults(cfg *Config, workspaceRoot string) {
 	if strings.TrimSpace(cfg.Worktree.BranchPrefix) == "" {
 		cfg.Worktree.BranchPrefix = def.Worktree.BranchPrefix
 	}
-	if len(cfg.Acceptance.Commands) == 0 {
+	if !cfg.Acceptance.CommandsConfigured {
 		cfg.Acceptance.Commands = def.Acceptance.Commands
+		cfg.Acceptance.CommandsConfigured = true
 	}
 	if strings.TrimSpace(cfg.Acceptance.Heuristic) == "" {
 		cfg.Acceptance.Heuristic = def.Acceptance.Heuristic

@@ -46,6 +46,40 @@ func TestResolveUsesRepoRootAndRelativeCWD(t *testing.T) {
 	}
 }
 
+func TestResolveUsesCanonicalSourceRootForManagedWorktree(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+	root := initGitRepo(t)
+	resolvedRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(root): %v", err)
+	}
+	worktreeRoot := filepath.Join(t.TempDir(), "managed")
+	runGit(t, root, "worktree", "add", worktreeRoot, "HEAD")
+	resolvedWorktreeRoot, err := filepath.EvalSymlinks(worktreeRoot)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(worktreeRoot): %v", err)
+	}
+	subdir := filepath.Join(worktreeRoot, "pkg")
+	if err := os.MkdirAll(subdir, 0o755); err != nil {
+		t.Fatalf("MkdirAll(subdir): %v", err)
+	}
+	info, err := Resolve(context.Background(), subdir)
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if info.Root != resolvedRoot {
+		t.Fatalf("canonical root = %q, want %q", info.Root, resolvedRoot)
+	}
+	if info.RepoRoot != resolvedWorktreeRoot {
+		t.Fatalf("repo root = %q, want %q", info.RepoRoot, resolvedWorktreeRoot)
+	}
+	if info.RelativeCWD != "pkg" {
+		t.Fatalf("relative cwd = %q", info.RelativeCWD)
+	}
+}
+
 func TestResolveOutsideGitKeepsInvocationRoot(t *testing.T) {
 	root := t.TempDir()
 	subdir := filepath.Join(root, "plain", "dir")

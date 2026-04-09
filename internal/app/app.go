@@ -161,7 +161,7 @@ func (a App) runRun(ctx context.Context, args []string, stdout, stderr io.Writer
 	fs.SetOutput(stderr)
 	requestFile := fs.String("f", "", "read request from file")
 	providerOverride := fs.String("provider", "", "override default provider")
-	worktreeMode := fs.String("worktree", "auto", "auto or off")
+	worktreeMode := fs.String("worktree", "auto", "auto, best_effort, or off")
 	if err := fs.Parse(args); err != nil {
 		return 1
 	}
@@ -268,6 +268,13 @@ func (a App) runShow(args []string, stdout, stderr io.Writer) int {
 	case "detail":
 		return printCurrentFile(stdout, stderr, l.DetailPath, "no current run detail")
 	case "config":
+		if source.Kind == "default" {
+			if cfgErr != nil {
+				writeln(stderr, cfgErr)
+				return 1
+			}
+			return writeJSON(stdout, stderr, cfg)
+		}
 		path := source.Path
 		if strings.TrimSpace(path) == "" {
 			path = config.Path(ws.Root)
@@ -806,7 +813,7 @@ func worktreeView(wt *phaseWorktreeInfo, ws workspace.Info, cfg config.Config) p
 	info := phaseWorktreeInfo{Mode: "in_place", ExecutionRoot: ws.Root}
 	if ws.IsGitRepo && cfg.Worktree.Enabled {
 		info.Mode = "auto"
-		info.RetentionPolicy = "managed worktree will be created when a run starts unless preparation falls back, then retained until the next run starts"
+		info.RetentionPolicy = "managed worktree will be created when a run starts and retained until the next run starts; run fails if isolated execution cannot be prepared unless best-effort mode is requested explicitly"
 	} else {
 		info.RetentionPolicy = "run in place; no managed worktree exists, so there is nothing to retain or clean up on the next run"
 	}

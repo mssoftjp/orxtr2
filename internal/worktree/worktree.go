@@ -6,6 +6,7 @@ import (
 	"crypto/sha1"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -31,6 +32,8 @@ type Info struct {
 	RetentionPolicy  string `json:"retention_policy"`
 }
 
+var errManagedWorktreeDirty = errors.New("cannot create managed worktree from a dirty source tree")
+
 func Read(path string) (Info, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -53,7 +56,7 @@ func Prepare(ctx context.Context, ws workspace.Info, cfg config.WorktreeConfig, 
 		Head:          ws.Head,
 	}
 	var warnings []string
-	if err := cleanupPrior(ctx, prior); err != nil {
+	if err := cleanupPrior(ctx, prior, ws.RepoRoot); err != nil {
 		warnings = append(warnings, err.Error())
 	}
 	if !ws.IsGitRepo {
@@ -66,10 +69,26 @@ func Prepare(ctx context.Context, ws workspace.Info, cfg config.WorktreeConfig, 
 		info.RetentionPolicy = "run in place; no managed worktree exists, so there is nothing to retain or clean up on the next run"
 		return info, warnings, nil
 	}
+	bestEffort := strings.TrimSpace(mode) == "best_effort"
 	if _, err := exec.LookPath("git"); err != nil {
+		if !bestEffort {
+			return Info{}, warnings, fmt.Errorf("managed worktree requires git: %w", err)
+		}
 		info.FallbackReason = "git executable not available"
 		info.RetentionPolicy = "run in place; no managed worktree exists, so there is nothing to retain or clean up on the next run"
 		return info, warnings, nil
+	}
+	dirtySummary, dirtyErr := gitDirtySummary(ctx, ws.Root)
+	if dirtyErr != nil {
+		if !bestEffort {
+			return Info{}, warnings, fmt.Errorf("dirty check failed (fail-closed): %w", dirtyErr)
+		}
+		info.FallbackReason = "dirty check failed"
+		info.RetentionPolicy = "run in place because source tree cleanliness could not be verified"
+		warnings = append(warnings, "dirty check failed: "+dirtyErr.Error()+"; falling back to in-place execution in best-effort mode")
+		return info, warnings, nil
+	} else if dirtySummary != "" {
+		return Info{}, warnings, fmt.Errorf("%w: %s", errManagedWorktreeDirty, dirtySummary)
 	}
 	managedRoot := cfg.Root
 	if strings.TrimSpace(managedRoot) == "" {
@@ -82,12 +101,18 @@ func Prepare(ctx context.Context, ws workspace.Info, cfg config.WorktreeConfig, 
 	}
 	branch := cfg.BranchPrefix + strings.TrimSpace(runID)
 	if err := os.MkdirAll(filepath.Dir(managedRoot), 0o755); err != nil {
+		if !bestEffort {
+			return Info{}, warnings, fmt.Errorf("cannot create worktree root %s: %w", filepath.Dir(managedRoot), err)
+		}
 		info.FallbackReason = "cannot create worktree root"
 		info.RetentionPolicy = "run in place because the managed worktree root could not be prepared"
 		warnings = append(warnings, err.Error())
 		return info, warnings, nil
 	}
 	if err := gitRun(ctx, ws.Root, "worktree", "add", "-q", "-b", branch, managedRoot, ws.Head); err != nil {
+		if !bestEffort {
+			return Info{}, warnings, fmt.Errorf("git worktree add failed: %w", err)
+		}
 		info.FallbackReason = "git worktree add failed"
 		info.RetentionPolicy = "run in place because git worktree add failed"
 		warnings = append(warnings, err.Error())
@@ -105,11 +130,14 @@ func Prepare(ctx context.Context, ws workspace.Info, cfg config.WorktreeConfig, 
 	return info, warnings, nil
 }
 
-func cleanupPrior(ctx context.Context, prior *Info) error {
+func cleanupPrior(ctx context.Context, prior *Info, activeRepoRoot string) error {
 	if prior == nil {
 		return nil
 	}
 	if !prior.CleanupOnNextRun || strings.TrimSpace(prior.ManagedRoot) == "" || prior.Mode != "worktree" {
+		return nil
+	}
+	if samePath(prior.ManagedRoot, activeRepoRoot) {
 		return nil
 	}
 	if err := gitRun(ctx, prior.SourceRoot, "worktree", "remove", "--force", prior.ManagedRoot); err != nil {
@@ -253,4 +281,103 @@ func repoBaseName(path string) string {
 		trimmed = filepath.Dir(trimmed)
 	}
 	return filepath.Base(trimmed)
+}
+
+func samePath(left, right string) bool {
+	left = filepath.Clean(strings.TrimSpace(left))
+	right = filepath.Clean(strings.TrimSpace(right))
+	if left == "" || right == "" {
+		return false
+	}
+	if left == right {
+		return true
+	}
+	leftResolved, leftErr := filepath.EvalSymlinks(left)
+	rightResolved, rightErr := filepath.EvalSymlinks(right)
+	if leftErr == nil && rightErr == nil {
+		return filepath.Clean(leftResolved) == filepath.Clean(rightResolved)
+	}
+	return false
+}
+
+func gitDirtySummary(ctx context.Context, root string) (string, error) {
+	cmd := exec.CommandContext(ctx, "git", "status", "--porcelain=v1", "--untracked-files=all")
+	cmd.Dir = root
+	out, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("git status failed: %w", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	if len(lines) == 1 && strings.TrimSpace(lines[0]) == "" {
+		return "", nil
+	}
+	hasStaged := false
+	hasUnstaged := false
+	hasUntracked := false
+	for _, line := range lines {
+		line = strings.TrimRight(line, "\r\n")
+		if line == "" {
+			continue
+		}
+		if runtimeManagedStatusPath(line) {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(line, "??"):
+			hasUntracked = true
+		default:
+			if len(line) >= 1 && line[0] != ' ' {
+				hasStaged = true
+			}
+			if len(line) >= 2 && line[1] != ' ' {
+				hasUnstaged = true
+			}
+		}
+	}
+	var states []string
+	if hasStaged {
+		states = append(states, "staged changes")
+	}
+	if hasUnstaged {
+		states = append(states, "unstaged changes")
+	}
+	if hasUntracked {
+		states = append(states, "untracked files")
+	}
+	if len(states) == 0 {
+		return "", nil
+	}
+	return "source tree has " + strings.Join(states, ", "), nil
+}
+
+func runtimeManagedStatusPath(line string) bool {
+	path := strings.TrimSpace(line)
+	if strings.HasPrefix(path, "?? ") {
+		path = strings.TrimSpace(strings.TrimPrefix(path, "?? "))
+	} else if len(path) > 3 {
+		path = strings.TrimSpace(path[3:])
+	}
+	if strings.Contains(path, " -> ") {
+		parts := strings.Split(path, " -> ")
+		path = strings.TrimSpace(parts[len(parts)-1])
+	}
+	path = filepath.ToSlash(path)
+	switch {
+	case path == ".orxtr2/run.lock":
+		return true
+	case path == ".orxtr2/current":
+		return true
+	case path == ".orxtr2/current.tmp":
+		return true
+	case path == ".orxtr2/current.legacy":
+		return true
+	case strings.HasPrefix(path, ".orxtr2/current/"):
+		return true
+	case strings.HasPrefix(path, ".orxtr2/current.legacy/"):
+		return true
+	case strings.HasPrefix(path, ".orxtr2/runs/"):
+		return true
+	default:
+		return false
+	}
 }

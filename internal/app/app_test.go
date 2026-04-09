@@ -61,7 +61,7 @@ func (b *blockingRunBroker) Run(_ context.Context, call model.Call) (json.RawMes
 	}
 	close(b.phaseStarted)
 	<-b.releasePhase
-	return json.RawMessage(`{"task_state":"done","summary_md":"plan done","next_action":"none","questions":[],"warnings":[],"artifacts":{"plan.md":"# plan\n"}}`), nil
+	return json.RawMessage(`{"task_state":"done","verdict":"","summary_md":"plan done","next_action":"none","questions":[],"warnings":[],"artifacts":{"plan.md":"# plan\n"}}`), nil
 }
 
 func TestDoctorPrefersPrimaryCodexProvider(t *testing.T) {
@@ -292,6 +292,27 @@ func TestShowHandlesMissingCurrentState(t *testing.T) {
 		if got := strings.TrimSpace(stdout.String()); !strings.Contains(got, tc.want) {
 			t.Fatalf("show %v = %q, want substring %q", tc.args, got, tc.want)
 		}
+	}
+}
+
+func TestShowConfigPrintsEffectiveDefaultConfigWhenNoFileExists(t *testing.T) {
+	root := t.TempDir()
+	oldwd, _ := os.Getwd()
+	t.Cleanup(func() { _ = os.Chdir(oldwd) })
+	if err := os.Chdir(root); err != nil {
+		t.Fatalf("Chdir: %v", err)
+	}
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+	if code := (App{}).runShow([]string{"config"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("show config exit = %d stderr=%s", code, stderr.String())
+	}
+	var cfg config.Config
+	if err := json.Unmarshal(stdout.Bytes(), &cfg); err != nil {
+		t.Fatalf("Unmarshal(config): %v\n%s", err, stdout.String())
+	}
+	if cfg.DefaultProvider != config.Default(root).DefaultProvider {
+		t.Fatalf("config = %+v", cfg)
 	}
 }
 

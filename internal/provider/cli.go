@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -82,8 +83,8 @@ func (e *DiagnosticError) DiagnosticInfo() map[string]any {
 			return axisForKind(e.Kind).Transient
 		}(),
 		"scope":   firstNonEmpty(e.Axis.Scope, axisForKind(e.Kind).Scope),
-		"summary":  e.Summary,
-		"detail":   e.Detail,
+		"summary": e.Summary,
+		"detail":  e.Detail,
 	}
 	return info
 }
@@ -219,9 +220,6 @@ func (CLIBroker) Check(ctx context.Context, provider string) error {
 	if err != nil {
 		return newDiagnosticError(provider, DiagnosticMissingBinary, "provider binary not found", command)
 	}
-	if provider == "claude" {
-		return checkClaude(ctx, path)
-	}
 	checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	tempRoot, err := os.MkdirTemp("", "orxtr2-preflight-")
@@ -231,7 +229,7 @@ func (CLIBroker) Check(ctx context.Context, provider string) error {
 	defer func() {
 		_ = os.RemoveAll(tempRoot)
 	}()
-	raw, err := (CLIBroker{}).Run(checkCtx, model.Call{
+	raw, err := preflightStructuredOutputCheck(checkCtx, path, model.Call{
 		Provider:        provider,
 		Mode:            "inspect",
 		Prompt:          `Return {"ok":true}.`,
@@ -250,6 +248,13 @@ func (CLIBroker) Check(ctx context.Context, provider string) error {
 		return newDiagnosticError(provider, DiagnosticStructuredOutput, "provider preflight returned unexpected output", path)
 	}
 	return nil
+}
+
+func preflightStructuredOutputCheck(ctx context.Context, commandPath string, call model.Call) (json.RawMessage, error) {
+	if call.Provider == "claude" {
+		return runClaude(ctx, commandPath, call)
+	}
+	return (CLIBroker{}).runOnce(ctx, call)
 }
 
 func (b CLIBroker) Run(ctx context.Context, call model.Call) (json.RawMessage, error) {
@@ -491,7 +496,9 @@ func classifyCLIError(provider string, runErr error, stderr, stdout string) erro
 		diag := newDiagnosticError(provider, DiagnosticInvocation, "provider command timed out", detail)
 		diag.Axis.Transient = true
 		return diag
-	case strings.Contains(lower, "auth"), strings.Contains(lower, "login"), strings.Contains(lower, "unauthorized"), strings.Contains(lower, "api key"), strings.Contains(lower, "forbidden"), strings.Contains(lower, "permission denied"):
+	case looksLikeSandboxFailure(lower):
+		return newDiagnosticError(provider, DiagnosticSandbox, "provider command hit sandbox or local permission restrictions", detail)
+	case strings.Contains(lower, "auth"), strings.Contains(lower, "login"), strings.Contains(lower, "unauthorized"), strings.Contains(lower, "api key"), strings.Contains(lower, "forbidden"):
 		return newDiagnosticError(provider, DiagnosticAuth, "provider authentication failed", detail)
 	case strings.Contains(lower, "git repository"), strings.Contains(lower, "not a git repository"), strings.Contains(lower, "repo check"), strings.Contains(lower, "repository check"):
 		return newDiagnosticError(provider, DiagnosticRepoCheck, "provider repository check failed", detail)
@@ -499,8 +506,6 @@ func classifyCLIError(provider string, runErr error, stderr, stdout string) erro
 		return newDiagnosticError(provider, DiagnosticCapability, "provider CLI does not support the required flags", detail)
 	case looksLikeNetworkFailure(lower):
 		return newDiagnosticError(provider, DiagnosticNetwork, "provider connectivity failed", detail)
-	case looksLikeSandboxFailure(lower):
-		return newDiagnosticError(provider, DiagnosticSandbox, "provider command hit sandbox or local permission restrictions", detail)
 	default:
 		if detail == "" {
 			detail = runErr.Error()
@@ -535,6 +540,7 @@ func looksLikeNetworkFailure(detail string) bool {
 func looksLikeSandboxFailure(detail string) bool {
 	for _, marker := range []string{
 		"operation not permitted",
+		"permission denied",
 		"read-only file system",
 		"sandbox restriction",
 		"access is denied",
@@ -571,33 +577,6 @@ func codexErrorDetail(stdout string) string {
 	return lastMessage
 }
 
-func checkClaude(ctx context.Context, commandPath string) error {
-	authOut, err := exec.CommandContext(ctx, commandPath, "auth", "status").CombinedOutput()
-	if err != nil {
-		return newDiagnosticError("claude", DiagnosticAuth, "provider authentication failed", strings.TrimSpace(string(authOut)))
-	}
-	var authStatus struct {
-		LoggedIn bool `json:"loggedIn"`
-	}
-	if err := json.Unmarshal(bytes.TrimSpace(authOut), &authStatus); err != nil {
-		return newDiagnosticError("claude", DiagnosticCapability, "provider auth status returned unexpected output", strings.TrimSpace(string(authOut)))
-	}
-	if !authStatus.LoggedIn {
-		return newDiagnosticError("claude", DiagnosticAuth, "provider authentication failed", "claude auth status reports logged out")
-	}
-	helpOut, err := exec.CommandContext(ctx, commandPath, "--help").CombinedOutput()
-	if err != nil {
-		return newDiagnosticError("claude", DiagnosticCapability, "provider CLI help failed", strings.TrimSpace(string(helpOut)))
-	}
-	helpText := string(helpOut)
-	for _, flag := range []string{"--print", "--output-format", "--json-schema", "--permission-mode"} {
-		if !strings.Contains(helpText, flag) {
-			return newDiagnosticError("claude", DiagnosticCapability, "provider CLI does not support the required flags", "missing "+flag)
-		}
-	}
-	return nil
-}
-
 func runClaude(ctx context.Context, command string, call model.Call) (json.RawMessage, error) {
 	args := claudeCommandArgs(call)
 	cmd := exec.CommandContext(ctx, command, args...)
@@ -608,9 +587,16 @@ func runClaude(ctx context.Context, command string, call model.Call) (json.RawMe
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
+		if raw, parseErr := lastClaudeStructuredOutput(stdout.Bytes()); parseErr == nil && len(raw) != 0 {
+			return raw, nil
+		}
 		return nil, classifyCLIError(call.Provider, err, stderr.String(), stdout.String())
 	}
-	if raw, ok := lastClaudeStructuredOutput(stdout.Bytes()); ok {
+	raw, parseErr := lastClaudeStructuredOutput(stdout.Bytes())
+	if parseErr != nil {
+		return nil, newDiagnosticError(call.Provider, DiagnosticStructuredOutput, "provider returned unreadable structured output", parseErr.Error())
+	}
+	if len(raw) != 0 {
 		return raw, nil
 	}
 	out := strings.TrimSpace(stdout.String())
@@ -646,31 +632,36 @@ func claudePermissionMode(mode string) string {
 	return "plan"
 }
 
-func lastClaudeStructuredOutput(stdout []byte) (json.RawMessage, bool) {
-	scanner := bufio.NewScanner(bytes.NewReader(stdout))
+func lastClaudeStructuredOutput(stdout []byte) (json.RawMessage, error) {
+	reader := bufio.NewReader(bytes.NewReader(stdout))
 	var last json.RawMessage
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
-		}
-		var payload map[string]any
-		if err := json.Unmarshal([]byte(line), &payload); err != nil {
-			continue
-		}
-		if raw, ok := payload["structured_output"]; ok {
-			if encoded, err := json.Marshal(raw); err == nil && json.Valid(encoded) {
-				last = encoded
+	for {
+		line, err := reader.ReadBytes('\n')
+		if len(line) > 0 {
+			line = bytes.TrimSpace(line)
+			if len(line) > 0 && json.Valid(line) {
+				var payload map[string]any
+				if jerr := json.Unmarshal(line, &payload); jerr == nil {
+					if raw, ok := payload["structured_output"]; ok {
+						if encoded, merr := json.Marshal(raw); merr == nil && json.Valid(encoded) {
+							last = encoded
+						}
+					} else if rawType, _ := payload["type"].(string); rawType == "result" {
+						if text, _ := payload["result"].(string); json.Valid([]byte(strings.TrimSpace(text))) {
+							last = json.RawMessage(strings.TrimSpace(text))
+						}
+					}
+				}
 			}
-			continue
 		}
-		if rawType, _ := payload["type"].(string); rawType == "result" {
-			if text, _ := payload["result"].(string); json.Valid([]byte(strings.TrimSpace(text))) {
-				last = json.RawMessage(strings.TrimSpace(text))
+		if err != nil {
+			if err == io.EOF {
+				break
 			}
+			return nil, err
 		}
 	}
-	return last, len(last) != 0
+	return last, nil
 }
 
 func loginAction(provider string) string {

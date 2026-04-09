@@ -1,11 +1,13 @@
 package phase
 
 import (
+	"bytes"
 	"context"
 	cryptorand "crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -166,24 +168,33 @@ func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) 
 		return FinalResult{}, err
 	}
 	resolvedPhases := config.ResolvePhases(opts.Config)
-	sourceExecutionRoot := opts.Workspace.Root
 	runID := newRunID(now)
 	runLayout := layout.NewRun(opts.Workspace.Root, runID)
+	wt, warnings, err := worktree.Prepare(ctx, opts.Workspace, opts.Config.Worktree, runLayout, opts.WorktreeMode, optionalWorktree(priorWorktree), runID)
+	if err != nil {
+		return FinalResult{}, err
+	}
 	if err := runLayout.EnsureRunDirs(); err != nil {
 		return FinalResult{}, err
 	}
 	if err := os.WriteFile(runLayout.RequestPath, []byte(strings.TrimSpace(opts.Request)+"\n"), 0o644); err != nil {
 		return FinalResult{}, err
 	}
+	if err := runLayout.WriteJSON(runLayout.WorktreePath, wt); err != nil {
+		return FinalResult{}, err
+	}
+	executionRoot := wt.ExecutionRoot
+	worktreeRoot := firstNonEmpty(wt.ManagedRoot, wt.ExecutionRoot)
+	executionWorkspace := workspaceForExecutionRoot(opts.Workspace, executionRoot)
 	var compiler request.Compiler
 	if r.Broker != nil {
 		compiler = request.BrokerCompiler{
 			Broker:        r.Broker,
 			Model:         opts.Config.Compiler,
-			WorkspaceRoot: sourceExecutionRoot,
+			WorkspaceRoot: executionRoot,
 		}
 	}
-	detail, _, err := request.Build(ctx, opts.Request, opts.RequestSource, opts.Workspace, resolvedPhases, nil, opts.ProviderHint, compiler)
+	detail, _, err := request.Build(ctx, opts.Request, opts.RequestSource, executionWorkspace, resolvedPhases, nil, opts.ProviderHint, compiler)
 	if err != nil {
 		return FinalResult{}, err
 	}
@@ -193,15 +204,6 @@ func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) 
 	if err := runLayout.WriteJSON(runLayout.PhaseCatalogPath, resolvedPhases); err != nil {
 		return FinalResult{}, err
 	}
-	wt, warnings, err := worktree.Prepare(ctx, opts.Workspace, opts.Config.Worktree, runLayout, opts.WorktreeMode, optionalWorktree(priorWorktree), runID)
-	if err != nil {
-		return FinalResult{}, err
-	}
-	if err := runLayout.WriteJSON(runLayout.WorktreePath, wt); err != nil {
-		return FinalResult{}, err
-	}
-	executionRoot := wt.ExecutionRoot
-	worktreeRoot := firstNonEmpty(wt.ManagedRoot, wt.ExecutionRoot)
 
 	totalCap := 0
 	for _, phaseCfg := range resolvedPhases {
@@ -272,7 +274,7 @@ func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) 
 			phaseCtx, cancelPhase = context.WithTimeout(ctx, time.Duration(phaseCfg.TimeoutSeconds)*time.Second)
 		}
 		schemaJSON := finalSchemaForPhase(phaseCfg, len(detail.DoneWhen) > 0)
-		result, artifactPaths, err := r.runPhase(phaseCtx, phaseCfg, executionRoot, phaseDir, prompt, schemaJSON, opts.Config)
+		result, artifactPaths, phaseRunWarnings, err := r.runPhase(phaseCtx, phaseCfg, executionRoot, phaseDir, prompt, schemaJSON, len(detail.DoneWhen) > 0, opts.Config)
 		cancelPhase()
 		if err != nil {
 			if ctx.Err() != nil {
@@ -288,6 +290,7 @@ func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) 
 			}
 			return FinalResult{}, r.failRun(activeLayout, &status, "retryable_error", err)
 		}
+		status.Warnings = append(status.Warnings, phaseRunWarnings...)
 		if warnings := validatePhaseResult(phaseCfg, detail, &result, latestReview); len(warnings) > 0 {
 			status.Warnings = append(status.Warnings, warnings...)
 		}
@@ -393,10 +396,12 @@ func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) 
 	return FinalResult{TaskState: "blocked", SummaryMD: status.Summary, NextAction: "none", Warnings: status.Warnings}, nil
 }
 
-func (r Runtime) runPhase(ctx context.Context, phaseCfg config.PhaseConfig, executionRoot, phaseDir, prompt, schemaJSON string, cfg config.Config) (FinalResult, []string, error) {
+func (r Runtime) runPhase(ctx context.Context, phaseCfg config.PhaseConfig, executionRoot, phaseDir, prompt, schemaJSON string, hasDoneWhen bool, cfg config.Config) (FinalResult, []string, []string, error) {
 	if phaseCfg.Kind == "command" {
-		return runAcceptance(ctx, executionRoot, phaseDir, phaseCfg.OutputFile, cfg.Acceptance.Commands, cfg.Acceptance.Heuristic)
+		result, artifactPaths, err := runAcceptance(ctx, executionRoot, phaseDir, phaseCfg.OutputFile, cfg.Acceptance.Commands, cfg.Acceptance.Heuristic)
+		return result, artifactPaths, nil, err
 	}
+	var runtimeWarnings []string
 	raw, err := r.Broker.Run(ctx, model.Call{
 		Provider:        phaseCfg.Provider,
 		Model:           phaseCfg.Model,
@@ -410,7 +415,7 @@ func (r Runtime) runPhase(ctx context.Context, phaseCfg config.PhaseConfig, exec
 	})
 	if err != nil {
 		if ctx.Err() != nil {
-			return FinalResult{}, nil, err
+			return FinalResult{}, nil, nil, err
 		}
 		if phaseCfg.Fallback != nil {
 			fallbackRaw, fallbackErr := r.Broker.Run(ctx, model.Call{
@@ -426,24 +431,25 @@ func (r Runtime) runPhase(ctx context.Context, phaseCfg config.PhaseConfig, exec
 			})
 			if fallbackErr == nil {
 				raw = fallbackRaw
+				runtimeWarnings = append(runtimeWarnings, fmt.Sprintf("phase %s fell back from %s to %s after provider failure", phaseCfg.Name, phaseCfg.Provider, phaseCfg.Fallback.Provider))
 				err = nil
 			} else {
-				return FinalResult{}, nil, &phaseRunError{PrimaryErr: err, FallbackErr: fallbackErr}
+				return FinalResult{}, nil, nil, &phaseRunError{PrimaryErr: err, FallbackErr: fallbackErr}
 			}
 		}
 	}
 	if err != nil {
-		return FinalResult{}, nil, &phaseRunError{PrimaryErr: err}
+		return FinalResult{}, nil, nil, &phaseRunError{PrimaryErr: err}
 	}
-	var result FinalResult
-	if err := json.Unmarshal(raw, &result); err != nil {
-		return FinalResult{}, nil, err
-	}
-	artifactPaths, err := materializeArtifacts(phaseDir, phaseCfg.OutputFile, result.SummaryMD, result.Artifacts)
+	result, err := decodeAndValidatePhaseResult(raw, phaseCfg, hasDoneWhen)
 	if err != nil {
-		return FinalResult{}, nil, err
+		return FinalResult{}, nil, nil, err
 	}
-	return result, artifactPaths, nil
+	artifactPaths, err := materializeArtifacts(phaseDir, phaseCfg.OutputFile, result.Artifacts)
+	if err != nil {
+		return FinalResult{}, nil, nil, err
+	}
+	return result, artifactPaths, runtimeWarnings, nil
 }
 
 func (r Runtime) resolvePhaseExecution(ctx context.Context, phaseCfg config.PhaseConfig) (phaseExecution, error) {
@@ -924,7 +930,7 @@ func latestReviewContext(paths layout.Layout, status Status) (*priorReviewContex
 	return &priorReviewContext{PhaseName: name, Result: result}, nil
 }
 
-func materializeArtifacts(phaseDir, outputFile, fallbackBody string, artifacts map[string]string) ([]string, error) {
+func materializeArtifacts(phaseDir, outputFile string, artifacts map[string]string) ([]string, error) {
 	if err := os.MkdirAll(phaseDir, 0o755); err != nil {
 		return nil, err
 	}
@@ -942,11 +948,7 @@ func materializeArtifacts(phaseDir, outputFile, fallbackBody string, artifacts m
 			}
 		}
 		if !found {
-			if artifacts == nil {
-				artifacts = map[string]string{}
-			}
-			artifacts[required] = strings.TrimSpace(fallbackBody) + "\n"
-			keys = append(keys, required)
+			return nil, fmt.Errorf("phase output is missing required artifact %q", required)
 		}
 	}
 	if len(keys) == 0 {
@@ -1096,13 +1098,17 @@ func dedupe(items []string) []string {
 }
 
 func gitDiffStat(ctx context.Context, executionRoot string) string {
-	cmd := exec.CommandContext(ctx, "git", "diff", "--stat")
-	cmd.Dir = executionRoot
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return ""
+	var parts []string
+	if unstaged := gitCommandOutput(ctx, executionRoot, "diff", "--stat", "--no-ext-diff", "--minimal"); unstaged != "" {
+		parts = append(parts, "== unstaged diff --stat ==\n"+unstaged)
 	}
-	return strings.TrimSpace(string(out))
+	if staged := gitCommandOutput(ctx, executionRoot, "diff", "--cached", "--stat", "--no-ext-diff", "--minimal"); staged != "" {
+		parts = append(parts, "== staged diff --stat ==\n"+staged)
+	}
+	if untracked := gitUntrackedFiles(ctx, executionRoot); len(untracked) > 0 {
+		parts = append(parts, "== untracked files ==\n"+strings.Join(untracked, "\n"))
+	}
+	return strings.TrimSpace(strings.Join(parts, "\n\n"))
 }
 
 const inspectDiffBudgetBytes = 24 * 1024
@@ -1126,15 +1132,15 @@ func gitWorkingTreeContext(ctx context.Context, executionRoot string, includeDif
 }
 
 func gitBoundedDiff(ctx context.Context, executionRoot string, budget int) string {
-	files := gitChangedFiles(ctx, executionRoot)
-	if len(files) == 0 || budget <= 0 {
+	chunks := gitDiffChunks(ctx, executionRoot)
+	if len(chunks) == 0 || budget <= 0 {
 		return ""
 	}
 	var included []string
 	var omitted []string
 	used := 0
-	for _, file := range files {
-		chunk := strings.TrimSpace(gitDiffForFile(ctx, executionRoot, file))
+	for _, chunkInfo := range chunks {
+		chunk := strings.TrimSpace(chunkInfo.Body)
 		if chunk == "" {
 			continue
 		}
@@ -1143,7 +1149,7 @@ func gitBoundedDiff(ctx context.Context, executionRoot string, budget int) strin
 			included = append(included, chunk)
 			used += chunkSize
 		} else {
-			omitted = append(omitted, file)
+			omitted = append(omitted, chunkInfo.Name)
 		}
 	}
 	if len(included) == 0 && len(omitted) == 0 {
@@ -1159,14 +1165,49 @@ func gitBoundedDiff(ctx context.Context, executionRoot string, budget int) strin
 	return strings.TrimSpace(strings.Join(parts, "\n\n"))
 }
 
-func gitChangedFiles(ctx context.Context, executionRoot string) []string {
-	cmd := exec.CommandContext(ctx, "git", "diff", "--name-only", "--no-ext-diff", "--minimal")
-	cmd.Dir = executionRoot
-	out, err := cmd.CombinedOutput()
-	if err != nil {
+type gitDiffChunk struct {
+	Name string
+	Body string
+}
+
+func gitDiffChunks(ctx context.Context, executionRoot string) []gitDiffChunk {
+	var chunks []gitDiffChunk
+	for _, file := range gitTrackedFiles(ctx, executionRoot, false) {
+		if diff := strings.TrimSpace(gitDiffForFile(ctx, executionRoot, file, false)); diff != "" {
+			chunks = append(chunks, gitDiffChunk{Name: file + " (unstaged)", Body: "== unstaged " + file + " ==\n" + diff})
+		}
+	}
+	for _, file := range gitTrackedFiles(ctx, executionRoot, true) {
+		if diff := strings.TrimSpace(gitDiffForFile(ctx, executionRoot, file, true)); diff != "" {
+			chunks = append(chunks, gitDiffChunk{Name: file + " (staged)", Body: "== staged " + file + " ==\n" + diff})
+		}
+	}
+	for _, file := range gitUntrackedFiles(ctx, executionRoot) {
+		if snippet := strings.TrimSpace(untrackedFileSnippet(executionRoot, file)); snippet != "" {
+			chunks = append(chunks, gitDiffChunk{Name: file + " (untracked)", Body: "== untracked " + file + " ==\n" + snippet})
+		}
+	}
+	return chunks
+}
+
+func gitTrackedFiles(ctx context.Context, executionRoot string, cached bool) []string {
+	args := []string{"diff", "--name-only", "--no-ext-diff", "--minimal"}
+	if cached {
+		args = append(args, "--cached")
+	}
+	return gitLines(ctx, executionRoot, args...)
+}
+
+func gitUntrackedFiles(ctx context.Context, executionRoot string) []string {
+	return gitLines(ctx, executionRoot, "ls-files", "--others", "--exclude-standard")
+}
+
+func gitLines(ctx context.Context, executionRoot string, args ...string) []string {
+	out := gitCommandOutput(ctx, executionRoot, args...)
+	if out == "" {
 		return nil
 	}
-	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	lines := strings.Split(strings.TrimSpace(out), "\n")
 	var files []string
 	for _, line := range lines {
 		line = strings.TrimSpace(line)
@@ -1178,14 +1219,183 @@ func gitChangedFiles(ctx context.Context, executionRoot string) []string {
 	return files
 }
 
-func gitDiffForFile(ctx context.Context, executionRoot, file string) string {
-	cmd := exec.CommandContext(ctx, "git", "diff", "--no-ext-diff", "--minimal", "--", file)
+func gitCommandOutput(ctx context.Context, executionRoot string, args ...string) string {
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = executionRoot
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func gitDiffForFile(ctx context.Context, executionRoot, file string, cached bool) string {
+	args := []string{"diff", "--no-ext-diff", "--minimal"}
+	if cached {
+		args = append(args, "--cached")
+	}
+	args = append(args, "--", file)
+	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = executionRoot
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return ""
 	}
 	return string(out)
+}
+
+const maxUntrackedSnippetBytes = 1024
+
+func untrackedFileSnippet(executionRoot, file string) string {
+	path := filepath.Join(executionRoot, filepath.FromSlash(file))
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	// Read only the bytes we need plus one extra to detect truncation.
+	buf := make([]byte, maxUntrackedSnippetBytes+1)
+	n, err := io.ReadFull(f, buf)
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		return ""
+	}
+	data := buf[:n]
+	if bytes.IndexByte(data, 0) >= 0 {
+		// Binary file — report size from stat instead of reading everything.
+		fi, serr := f.Stat()
+		if serr != nil {
+			return "(binary file)"
+		}
+		return fmt.Sprintf("(binary file, %d bytes)", fi.Size())
+	}
+	if n > maxUntrackedSnippetBytes {
+		data = append(data[:maxUntrackedSnippetBytes], []byte("\n...(truncated)")...)
+	}
+	return string(data)
+}
+
+type phaseResultContract struct {
+	Required         []string
+	Allowed          map[string]struct{}
+	ArrayFields      map[string]map[string]struct{}
+	ArrayRequired    map[string][]string
+	RequiredArtifact string
+	ValidTaskState   map[string]struct{}
+	ValidVerdict     map[string]struct{}
+}
+
+func decodeAndValidatePhaseResult(raw []byte, phaseCfg config.PhaseConfig, hasDoneWhen bool) (FinalResult, error) {
+	contract := phaseResultContractFor(phaseCfg, hasDoneWhen)
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &top); err != nil {
+		return FinalResult{}, err
+	}
+	for key := range top {
+		if _, ok := contract.Allowed[key]; !ok {
+			return FinalResult{}, fmt.Errorf("phase %s returned unexpected field %q", phaseCfg.Name, key)
+		}
+	}
+	for _, key := range contract.Required {
+		if _, ok := top[key]; !ok {
+			return FinalResult{}, fmt.Errorf("phase %s is missing required field %q", phaseCfg.Name, key)
+		}
+	}
+	if contract.RequiredArtifact != "" {
+		rawArtifacts, ok := top["artifacts"]
+		if !ok {
+			return FinalResult{}, fmt.Errorf("phase %s is missing required artifact %q in artifacts", phaseCfg.Name, contract.RequiredArtifact)
+		}
+		var artifacts map[string]string
+		if err := json.Unmarshal(rawArtifacts, &artifacts); err != nil {
+			return FinalResult{}, fmt.Errorf("phase %s artifacts field is invalid: %w", phaseCfg.Name, err)
+		}
+		found := false
+		for name := range artifacts {
+			if filepath.Base(name) == contract.RequiredArtifact {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return FinalResult{}, fmt.Errorf("phase %s is missing required artifact %q in artifacts", phaseCfg.Name, contract.RequiredArtifact)
+		}
+	}
+	for field, allowed := range contract.ArrayFields {
+		rawField, ok := top[field]
+		if !ok {
+			continue
+		}
+		var items []map[string]json.RawMessage
+		if err := json.Unmarshal(rawField, &items); err != nil {
+			return FinalResult{}, fmt.Errorf("phase %s field %q is invalid: %w", phaseCfg.Name, field, err)
+		}
+		for i, item := range items {
+			for key := range item {
+				if _, ok := allowed[key]; !ok {
+					return FinalResult{}, fmt.Errorf("phase %s field %q item %d returned unexpected key %q", phaseCfg.Name, field, i, key)
+				}
+			}
+			for _, key := range contract.ArrayRequired[field] {
+				if _, ok := item[key]; !ok {
+					return FinalResult{}, fmt.Errorf("phase %s field %q item %d is missing required key %q", phaseCfg.Name, field, i, key)
+				}
+			}
+		}
+	}
+	var result FinalResult
+	if err := json.Unmarshal(raw, &result); err != nil {
+		return FinalResult{}, err
+	}
+	if _, ok := contract.ValidTaskState[result.TaskState]; !ok {
+		return FinalResult{}, fmt.Errorf("phase %s returned invalid task_state %q", phaseCfg.Name, result.TaskState)
+	}
+	if _, ok := contract.ValidVerdict[result.Verdict]; !ok {
+		return FinalResult{}, fmt.Errorf("phase %s returned invalid verdict %q", phaseCfg.Name, result.Verdict)
+	}
+	return result, nil
+}
+
+func phaseResultContractFor(phaseCfg config.PhaseConfig, hasDoneWhen bool) phaseResultContract {
+	allowed := map[string]struct{}{
+		"task_state":  {},
+		"verdict":     {},
+		"summary_md":  {},
+		"next_action": {},
+		"questions":   {},
+		"warnings":    {},
+		"artifacts":   {},
+	}
+	required := []string{"task_state", "verdict", "summary_md", "next_action", "questions", "warnings"}
+	arrayFields := map[string]map[string]struct{}{}
+	arrayRequired := map[string][]string{}
+	requiredArtifact := strings.TrimSpace(filepath.Base(phaseCfg.OutputFile))
+	if (isVerificationPhaseName(phaseCfg.Name) && hasDoneWhen) || isInspectPhaseName(phaseCfg.Name) {
+		allowed["verified_criteria"] = struct{}{}
+		required = append(required, "verified_criteria")
+		arrayFields["verified_criteria"] = map[string]struct{}{"criterion": {}, "met": {}, "evidence": {}}
+		arrayRequired["verified_criteria"] = []string{"criterion", "met", "evidence"}
+	}
+	if isReviewPhaseName(phaseCfg.Name) || isInspectPhaseName(phaseCfg.Name) {
+		allowed["issues"] = struct{}{}
+		required = append(required, "issues")
+		arrayFields["issues"] = map[string]struct{}{"id": {}, "severity": {}, "file": {}, "line": {}, "excerpt": {}, "description": {}}
+		arrayRequired["issues"] = []string{"id", "severity", "file", "line", "excerpt", "description"}
+	}
+	if isFixPhaseName(phaseCfg.Name) || isInspectPhaseName(phaseCfg.Name) {
+		allowed["addressed_issues"] = struct{}{}
+		required = append(required, "addressed_issues")
+		arrayFields["addressed_issues"] = map[string]struct{}{"id": {}, "resolution": {}, "description": {}}
+		arrayRequired["addressed_issues"] = []string{"id", "resolution", "description"}
+	}
+	return phaseResultContract{
+		Required:         required,
+		Allowed:          allowed,
+		ArrayFields:      arrayFields,
+		ArrayRequired:    arrayRequired,
+		RequiredArtifact: requiredArtifact,
+		ValidTaskState:   map[string]struct{}{"done": {}, "needs_input": {}, "blocked": {}, "retryable_error": {}},
+		ValidVerdict:     map[string]struct{}{"": {}, "clean": {}, "issues_found": {}, "partial": {}},
+	}
 }
 
 func validatePhaseResult(phaseCfg config.PhaseConfig, detail request.Detail, result *FinalResult, latestReview *priorReviewContext) []string {
@@ -1287,6 +1497,21 @@ func optionalWorktree(info worktree.Info) *worktree.Info {
 		return nil
 	}
 	return &info
+}
+
+func workspaceForExecutionRoot(ws workspace.Info, executionRoot string) workspace.Info {
+	if strings.TrimSpace(executionRoot) == "" {
+		return ws
+	}
+	execution := ws
+	execution.Root = executionRoot
+	execution.RepoRoot = executionRoot
+	if strings.TrimSpace(ws.RelativeCWD) == "" {
+		execution.InvocationCWD = executionRoot
+		return execution
+	}
+	execution.InvocationCWD = filepath.Join(executionRoot, filepath.FromSlash(ws.RelativeCWD))
+	return execution
 }
 
 func firstNonEmpty(values ...string) string {

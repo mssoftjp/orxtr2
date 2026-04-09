@@ -6,6 +6,7 @@
 
 - Go 1.26+
 - git
+- Unix-like platform for `orxtr2 run` (`run.lock` and acceptance execution are only supported on Unix-like systems in this build)
 - `codex` CLI for the default runtime
 - `claude` CLI is optional; the default `plan` and `review` phases prefer Claude Opus 4.6 and fall back to Codex when needed
 
@@ -86,6 +87,7 @@ Core commands:
 ./orxtr2 run -f request.md
 ./orxtr2 run --provider codex "force all agent phases onto codex"
 ./orxtr2 run --worktree off "run in place"
+./orxtr2 run --worktree best_effort "allow in-place fallback when worktree setup fails"
 ./orxtr2 show status
 ./orxtr2 show status --json
 ./orxtr2 show detail
@@ -100,6 +102,9 @@ Notes:
 - `show status` is intended to be polled while `run` is active.
 - `show phase <name>` prints the latest artifact path for that phase.
 - `run --provider <name>` rewrites agent-phase provider selection to a compatible profile for that provider.
+- `run --worktree auto` is fail-closed: if `orxtr2` cannot secure an isolated managed worktree, the run stops instead of mutating the source repo in place.
+- When worktree mode is enabled, the source tree must be clean before the run starts. Tracked, staged, and untracked user changes abort the run.
+- `run --worktree best_effort` is the only mode that permits an in-place fallback after worktree setup or prerequisite checks fail.
 
 ## Config
 
@@ -168,7 +173,7 @@ When worktree mode is enabled, the managed worktree path is also run-scoped by d
 
 If an older workspace still has `.orxtr2/current/` as a real directory, the next successful run migrates it to `.orxtr2/current.legacy/` before creating the `current` symlink.
 
-Managed worktrees are retained after a run for inspection, then cleaned up best-effort at the start of the next run. If worktrees are disabled or unavailable, `orxtr2` falls back to in-place execution and records the reason in `.orxtr2/current/worktree.json`.
+Managed worktrees are retained after a run for inspection, then cleaned up best-effort at the start of the next run. When worktree mode is `auto`, `orxtr2` fails the run if it cannot prepare the managed worktree, cannot verify source-tree cleanliness, or finds a dirty source tree. Only `--worktree best_effort` permits an in-place fallback, and the fallback reason is recorded in `.orxtr2/current/worktree.json`.
 
 If `worktree.root` is explicitly configured, that fixed path is used as-is and run-scoped path isolation is disabled for that workspace. In that mode, stale cleanup still depends on the previous run being removed successfully before the next `git worktree add`.
 
@@ -196,7 +201,7 @@ Stable JSON surfaces:
 
 All non-plan phases receive the latest `plan.md` artifact. Inspect phases also receive the immediate prior phase result so they can verify or supplement missing checklist coverage before handing off to `review`. Review phases receive the latest prior `inspect.md` or `inspect2.md` artifact, plus that inspect phase's structured result, when the immediately preceding completed phase was an inspect phase.
 
-Inspect phases receive `git diff --stat`, and `check` / `review` also receive a bounded code diff so review decisions are based on concrete changes rather than summary-only context.
+Inspect/review context includes unstaged diffs, staged diffs, and untracked-file summaries so router and verification phases see the same working-tree reality.
 
 ## Acceptance Defaults
 
@@ -234,6 +239,14 @@ ORXTR2_E2E_CODEX=1 go test ./internal/app -run TestE2ECodexMiniFlow -count=1
 ```
 
 That smoke test is opt-in, requires working Codex credentials, runs with `--worktree off` in a temp repo, and verifies the final task state, router output, file mutation, acceptance scope, inspect artifact generation, inspect prompt context injection, clean-review `inspect2` skipping, and JSON status/router surfaces.
+
+Additional live CLI smoke checks that were exercised during the worktree hardening changes:
+
+- `run --worktree auto` from a clean source repo completes in managed-worktree mode and keeps `.orxtr2/current` anchored to the source repo.
+- rerunning `orxtr2 run` from a retained managed worktree still writes to the source repo's canonical store, and the next managed worktree is created as a sibling instead of nesting under the retained worktree.
+- `run --worktree auto` hard-fails on dirty source trees, including staged and untracked changes.
+- `run --worktree best_effort` falls back to `in_place` when `git worktree add` fails, records the fallback reason in `.orxtr2/current/worktree.json`, and still completes acceptance in the source repo execution root.
+- Claude structured-output recovery was exercised against mixed verbose output and large single-line payloads so preflight and phase execution share the same parsing assumptions.
 
 ## Release
 

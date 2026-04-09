@@ -39,13 +39,30 @@ func Resolve(ctx context.Context, invocationCWD string) (Info, error) {
 	if err != nil {
 		return info, nil
 	}
+	gitCommonDir, _ := gitOutput(ctx, resolvedAbs, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	canonicalRoot := canonicalWorkspaceRoot(repoRoot, gitCommonDir)
 	info.IsGitRepo = true
-	info.Root = repoRoot
+	info.Root = canonicalRoot
 	info.RepoRoot = repoRoot
 	info.RelativeCWD = relativePath(repoRoot, resolvedAbs)
-	info.GitCommonDir, _ = gitOutput(ctx, resolvedAbs, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	info.GitCommonDir = gitCommonDir
 	info.Head, _ = gitOutput(ctx, resolvedAbs, "rev-parse", "HEAD")
 	return info, nil
+}
+
+func canonicalWorkspaceRoot(repoRoot, gitCommonDir string) string {
+	repoRoot = filepath.Clean(strings.TrimSpace(repoRoot))
+	commonDir := filepath.Clean(strings.TrimSpace(gitCommonDir))
+	if repoRoot == "" {
+		return repoRoot
+	}
+	if commonDir == "" {
+		return repoRoot
+	}
+	if filepath.Base(commonDir) == ".git" {
+		return filepath.Dir(commonDir)
+	}
+	return repoRoot
 }
 
 func relativePath(root, cwd string) string {

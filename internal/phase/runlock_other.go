@@ -2,7 +2,10 @@
 
 package phase
 
-import "os"
+import (
+	"errors"
+	"os"
+)
 
 type noopRunLock struct {
 	file *os.File
@@ -13,7 +16,8 @@ func acquireWorkspaceRunLock(path string) (workspaceRunLock, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &noopRunLock{file: file}, nil
+	_ = file.Close()
+	return nil, errors.New("orxtr2 run is currently supported only on Unix-like platforms")
 }
 
 func (l *noopRunLock) Release() error {

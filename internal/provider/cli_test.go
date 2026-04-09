@@ -180,6 +180,107 @@ printf '%s\n' '{"type":"result","structured_output":{"ok":true}}'
 	}
 }
 
+func TestCLIBrokerCheckUsesClaudeStructuredPreflight(t *testing.T) {
+	binDir := t.TempDir()
+	script := filepath.Join(binDir, "claude")
+	body := `#!/bin/sh
+set -eu
+printf '%s\n' '{"type":"result","structured_output":{"ok":true}}'
+`
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if err := (CLIBroker{}).Check(context.Background(), "claude"); err != nil {
+		t.Fatalf("Check: %v", err)
+	}
+}
+
+func TestCLIBrokerRunRecoversClaudeStructuredOutputOnExitError(t *testing.T) {
+	binDir := t.TempDir()
+	script := filepath.Join(binDir, "claude")
+	body := `#!/bin/sh
+set -eu
+printf '%s\n' '{"type":"result","structured_output":{"ok":true}}'
+echo "warning on stderr" >&2
+exit 1
+`
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	raw, err := (CLIBroker{}).Run(context.Background(), model.Call{
+		Provider:      "claude",
+		Model:         "claude-opus-4-6",
+		Effort:        "high",
+		Mode:          "inspect",
+		Prompt:        "ignored",
+		WorkspaceRoot: t.TempDir(),
+		SchemaJSON:    `{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}`,
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if string(raw) != `{"ok":true}` {
+		t.Fatalf("raw = %s", raw)
+	}
+}
+
+func TestCLIBrokerRunParsesLargeClaudeStructuredOutputLine(t *testing.T) {
+	binDir := t.TempDir()
+	script := filepath.Join(binDir, "claude")
+	largePayload := strings.Repeat("x", 200000)
+	body := "#!/bin/sh\nset -eu\nprintf '%s\\n' '{\"type\":\"result\",\"structured_output\":{\"ok\":true,\"payload\":\"" + largePayload + "\"}}'\n"
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	raw, err := (CLIBroker{}).Run(context.Background(), model.Call{
+		Provider:      "claude",
+		Model:         "claude-opus-4-6",
+		Effort:        "high",
+		Mode:          "inspect",
+		Prompt:        "ignored",
+		WorkspaceRoot: t.TempDir(),
+		SchemaJSON:    `{"type":"object","properties":{"ok":{"type":"boolean"},"payload":{"type":"string"}},"required":["ok","payload"]}`,
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if !strings.Contains(string(raw), `"payload":"`+largePayload+`"`) {
+		t.Fatalf("raw payload missing")
+	}
+}
+
+func TestCLIBrokerRunIgnoresClaudeVerboseLinesBeforeStructuredOutput(t *testing.T) {
+	binDir := t.TempDir()
+	script := filepath.Join(binDir, "claude")
+	body := `#!/bin/sh
+set -eu
+printf '%s\n' 'verbose: starting run'
+printf '%s\n' '{"type":"result","structured_output":{"ok":true}}'
+`
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	raw, err := (CLIBroker{}).Run(context.Background(), model.Call{
+		Provider:      "claude",
+		Model:         "claude-opus-4-6",
+		Effort:        "high",
+		Mode:          "inspect",
+		Prompt:        "ignored",
+		WorkspaceRoot: t.TempDir(),
+		SchemaJSON:    `{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}`,
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if string(raw) != `{"ok":true}` {
+		t.Fatalf("raw = %s", raw)
+	}
+}
+
 func TestCLIBrokerRunClassifiesAuthFailure(t *testing.T) {
 	binDir := t.TempDir()
 	script := filepath.Join(binDir, "codex")
@@ -621,17 +722,17 @@ func TestClassifyCLIErrorRecognizesSandboxFailure(t *testing.T) {
 	}
 }
 
-func TestClassifyCLIErrorTreatsPermissionDeniedAsAuth(t *testing.T) {
+func TestClassifyCLIErrorTreatsPermissionDeniedAsSandbox(t *testing.T) {
 	err := classifyCLIError("codex", errors.New("boom"), "permission denied", "")
 	var diag *DiagnosticError
 	if !errors.As(err, &diag) {
 		t.Fatalf("expected DiagnosticError, got %v", err)
 	}
-	if diag.Kind != DiagnosticAuth {
+	if diag.Kind != DiagnosticSandbox {
 		t.Fatalf("kind = %q", diag.Kind)
 	}
 	status := StatusFromError(diag)
-	if status.Origin != "auth" || status.Scope != "configuration" {
+	if status.Origin != "sandbox" || status.Scope != "environment" {
 		t.Fatalf("status = %+v", status)
 	}
 }

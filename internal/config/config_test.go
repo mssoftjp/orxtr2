@@ -148,6 +148,43 @@ func TestApplyDefaultsPreservesPartialModelOverrides(t *testing.T) {
 	}
 }
 
+func TestApplyDefaultsPreservesExplicitEmptyAcceptanceCommands(t *testing.T) {
+	root := t.TempDir()
+	cfg := Config{
+		Acceptance: AcceptanceConfig{
+			Commands:           []string{},
+			CommandsConfigured: true,
+		},
+	}
+	applyDefaults(&cfg, root)
+	if cfg.Acceptance.Commands == nil {
+		t.Fatal("commands should remain explicitly empty, not nil")
+	}
+	if len(cfg.Acceptance.Commands) != 0 {
+		t.Fatalf("commands = %#v", cfg.Acceptance.Commands)
+	}
+}
+
+func TestLoadResolvedPreservesExplicitEmptyAcceptanceCommands(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, ".orxtr2"), 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".orxtr2", "config.json"), []byte("{\"version\":1,\"default_provider\":\"codex\",\"compiler\":{\"provider\":\"codex\",\"model\":\"gpt-5.4\",\"effort\":\"high\"},\"router\":{\"provider\":\"codex\",\"model\":\"gpt-5.4\",\"effort\":\"high\"},\"worktree\":{\"enabled\":true,\"branch_prefix\":\"orxtr2/\"},\"acceptance\":{\"commands\":[]},\"phases\":[]}"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	cfg, _, err := LoadResolved(root)
+	if err != nil {
+		t.Fatalf("LoadResolved: %v", err)
+	}
+	if cfg.Acceptance.Commands == nil {
+		t.Fatal("commands should remain explicitly empty, not nil")
+	}
+	if len(cfg.Acceptance.Commands) != 0 {
+		t.Fatalf("commands = %#v", cfg.Acceptance.Commands)
+	}
+}
+
 func TestCheckedInConfigMatchesDefault(t *testing.T) {
 	root, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {

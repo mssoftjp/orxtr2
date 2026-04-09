@@ -61,17 +61,17 @@ func (f *fakeBroker) Run(_ context.Context, call model.Call) (json.RawMessage, e
 	f.phaseRoots = append(f.phaseRoots, call.WorkspaceRoot)
 	switch f.phaseCalls {
 	case 1:
-		return json.RawMessage(`{"task_state":"done","summary_md":"plan done","next_action":"implement","questions":[],"warnings":[],"artifacts":{"plan.md":"# plan\n"}}`), nil
+		return json.RawMessage(`{"task_state":"done","verdict":"","summary_md":"plan done","next_action":"implement","questions":[],"warnings":[],"artifacts":{"plan.md":"# plan\n"}}`), nil
 	case 2:
-		return json.RawMessage(`{"task_state":"done","summary_md":"implement done","next_action":"check","questions":[],"warnings":[],"artifacts":{"implement.md":"# implement\n"}}`), nil
+		return json.RawMessage(`{"task_state":"done","verdict":"","summary_md":"implement done","next_action":"check","questions":[],"warnings":[],"artifacts":{"implement.md":"# implement\n"}}`), nil
 	case 3:
 		return json.RawMessage(`{"task_state":"done","verdict":"clean","summary_md":"check done","next_action":"inspect","questions":[],"warnings":[],"verified_criteria":[{"criterion":"tests pass","met":true,"evidence":"verified in check"}],"artifacts":{"check.md":"# check\n"}}`), nil
 	case 4:
-		return json.RawMessage(`{"task_state":"done","summary_md":"inspect done","next_action":"review","questions":[],"warnings":[],"artifacts":{"inspect.md":"# inspect\n"}}`), nil
+		return json.RawMessage(`{"task_state":"done","verdict":"partial","summary_md":"inspect done","next_action":"review","questions":[],"warnings":[],"verified_criteria":[{"criterion":"tests pass","met":true,"evidence":"supplemented in inspect"}],"issues":[],"addressed_issues":[],"artifacts":{"inspect.md":"# inspect\n"}}`), nil
 	case 5:
-		return json.RawMessage(`{"task_state":"done","verdict":"clean","summary_md":"review done","next_action":"acceptance","questions":[],"warnings":[],"verified_criteria":[{"criterion":"tests pass","met":true,"evidence":"verified in review"}],"artifacts":{"review.md":"# review\n"}}`), nil
+		return json.RawMessage(`{"task_state":"done","verdict":"clean","summary_md":"review done","next_action":"acceptance","questions":[],"warnings":[],"verified_criteria":[{"criterion":"tests pass","met":true,"evidence":"verified in review"}],"issues":[],"artifacts":{"review.md":"# review\n"}}`), nil
 	case 6:
-		return json.RawMessage(`{"task_state":"done","summary_md":"fix done","next_action":"acceptance","questions":[],"warnings":[],"artifacts":{"fix.md":"# fix\n"}}`), nil
+		return json.RawMessage(`{"task_state":"done","verdict":"","summary_md":"fix done","next_action":"acceptance","questions":[],"warnings":[],"addressed_issues":[],"artifacts":{"fix.md":"# fix\n"}}`), nil
 	default:
 		return json.RawMessage(`{"goal":"goal","tasks":["t"],"done_when":["d"],"notes":[]}`), nil
 	}
@@ -85,7 +85,7 @@ func (deletingOutputDirBroker) Run(_ context.Context, call model.Call) (json.Raw
 	if err := os.RemoveAll(call.OutputDir); err != nil {
 		return nil, err
 	}
-	return json.RawMessage(`{"task_state":"done","summary_md":"implement done","next_action":"acceptance","questions":[],"warnings":[],"artifacts":{"implement.md":"# implement\n"}}`), nil
+	return json.RawMessage(`{"task_state":"done","verdict":"","summary_md":"implement done","next_action":"acceptance","questions":[],"warnings":[],"artifacts":{"implement.md":"# implement\n"}}`), nil
 }
 
 func TestRuntimeRunWritesCurrentLayout(t *testing.T) {
@@ -332,6 +332,90 @@ func TestRuntimeRunUsesDistinctManagedWorktreePathAcrossRuns(t *testing.T) {
 	}
 	if !strings.Contains(first.ManagedRoot, "run-") || !strings.Contains(second.ManagedRoot, "run-") {
 		t.Fatalf("managed roots are not run-scoped: %q / %q", first.ManagedRoot, second.ManagedRoot)
+	}
+}
+
+func TestRuntimeRunFromRetainedManagedWorktreeKeepsCanonicalStore(t *testing.T) {
+	root := initGitRepo(t)
+	resolvedRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(root): %v", err)
+	}
+	cfg := config.Default(root)
+	run := func(ws workspace.Info) InfoResult {
+		rt := Runtime{Broker: &fakeBroker{}}
+		result, err := rt.Run(context.Background(), RunOptions{
+			Request:       "## Goal\nImplement\n\n## Tasks\n- code\n\n## Done When\n- tests pass\n",
+			RequestSource: "inline",
+			Config:        cfg,
+			Workspace:     ws,
+			Layout:        layout.New(ws.Root),
+			ProviderHint:  "codex",
+			WorktreeMode:  "auto",
+		})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if result.TaskState != "done" {
+			t.Fatalf("task state = %q", result.TaskState)
+		}
+		var info InfoResult
+		data, err := os.ReadFile(filepath.Join(root, ".orxtr2", "current", "worktree.json"))
+		if err != nil {
+			t.Fatalf("ReadFile(worktree.json): %v", err)
+		}
+		if err := json.Unmarshal(data, &info); err != nil {
+			t.Fatalf("Unmarshal(worktree.json): %v", err)
+		}
+		return info
+	}
+
+	first := run(workspace.Info{
+		Root:          root,
+		InvocationCWD: root,
+		IsGitRepo:     true,
+		RepoRoot:      root,
+		GitCommonDir:  filepath.Join(root, ".git"),
+		Head:          gitHead(t, root),
+	})
+	if first.ManagedRoot == "" {
+		t.Fatalf("first managed root = %+v", first)
+	}
+	resolvedManagedRoot, err := filepath.EvalSymlinks(first.ManagedRoot)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(managed root): %v", err)
+	}
+	managedInvocation := filepath.Join(first.ManagedRoot, "pkg")
+	if err := os.MkdirAll(managedInvocation, 0o755); err != nil {
+		t.Fatalf("MkdirAll(managedInvocation): %v", err)
+	}
+	ws, err := workspace.Resolve(context.Background(), managedInvocation)
+	if err != nil {
+		t.Fatalf("workspace.Resolve: %v", err)
+	}
+	if ws.Root != resolvedRoot {
+		t.Fatalf("workspace root = %q, want canonical root %q", ws.Root, resolvedRoot)
+	}
+	if ws.RepoRoot != resolvedManagedRoot {
+		t.Fatalf("repo root = %q, want managed root %q", ws.RepoRoot, resolvedManagedRoot)
+	}
+	second := run(ws)
+	if second.ManagedRoot == first.ManagedRoot {
+		t.Fatalf("managed root reused across rerun: %q", second.ManagedRoot)
+	}
+	currentTarget, err := os.Readlink(filepath.Join(root, ".orxtr2", "current"))
+	if err != nil {
+		t.Fatalf("Readlink(source current): %v", err)
+	}
+	if !strings.HasPrefix(currentTarget, "runs/run-") {
+		t.Fatalf("source current target = %q", currentTarget)
+	}
+	mirrorTarget, err := os.Readlink(filepath.Join(first.ManagedRoot, ".orxtr2", "current"))
+	if err != nil {
+		t.Fatalf("Readlink(worktree current): %v", err)
+	}
+	if mirrorTarget != filepath.Join(root, ".orxtr2", "current") {
+		t.Fatalf("managed worktree mirror target = %q, want source current path", mirrorTarget)
 	}
 }
 
@@ -787,7 +871,7 @@ func TestRunAcceptanceExplainsFailures(t *testing.T) {
 	}
 }
 
-func TestRunPhaseMaterializesRequiredOutputFile(t *testing.T) {
+func TestRunPhaseFailsWhenRequiredOutputFileIsMissing(t *testing.T) {
 	root := t.TempDir()
 	phaseDir := filepath.Join(root, "phase")
 	if err := os.MkdirAll(phaseDir, 0o755); err != nil {
@@ -795,7 +879,7 @@ func TestRunPhaseMaterializesRequiredOutputFile(t *testing.T) {
 	}
 	rt := Runtime{Broker: &requiredArtifactBroker{}}
 	cfg := config.Default(root)
-	result, artifactPaths, err := rt.runPhase(context.Background(), config.PhaseConfig{
+	_, _, _, err := rt.runPhase(context.Background(), config.PhaseConfig{
 		Name:       "review",
 		Kind:       "agent",
 		Mode:       "inspect",
@@ -803,22 +887,12 @@ func TestRunPhaseMaterializesRequiredOutputFile(t *testing.T) {
 		Model:      "gpt-5.4",
 		Effort:     "medium",
 		OutputFile: "review.md",
-	}, root, phaseDir, "prompt", finalSchemaForPhase(config.PhaseConfig{Name: "review"}, false), cfg)
-	if err != nil {
-		t.Fatalf("runPhase: %v", err)
+	}, root, phaseDir, "prompt", finalSchemaForPhase(config.PhaseConfig{Name: "review"}, false), false, cfg)
+	if err == nil {
+		t.Fatal("expected missing required artifact error")
 	}
-	if result.TaskState != "done" {
-		t.Fatalf("task state = %q", result.TaskState)
-	}
-	if len(artifactPaths) != 1 || filepath.Base(artifactPaths[0]) != "review.md" {
-		t.Fatalf("artifact paths = %#v", artifactPaths)
-	}
-	body, err := os.ReadFile(filepath.Join(phaseDir, "review.md"))
-	if err != nil {
-		t.Fatalf("ReadFile: %v", err)
-	}
-	if string(body) != "review summary\n" {
-		t.Fatalf("artifact body = %q", string(body))
+	if !strings.Contains(err.Error(), `missing required artifact "review.md"`) {
+		t.Fatalf("unexpected error: %v", err)
 	}
 }
 
@@ -1120,7 +1194,7 @@ func TestFinalSchemaForInspectPhase(t *testing.T) {
 func TestMaterializeArtifactsRecreatesPhaseDir(t *testing.T) {
 	root := t.TempDir()
 	phaseDir := filepath.Join(root, "missing", "phase")
-	paths, err := materializeArtifacts(phaseDir, "implement.md", "summary", nil)
+	paths, err := materializeArtifacts(phaseDir, "implement.md", map[string]string{"implement.md": "summary\n"})
 	if err != nil {
 		t.Fatalf("materializeArtifacts: %v", err)
 	}
@@ -1143,7 +1217,7 @@ func TestRunPhaseRecreatesOutputDirBeforeMaterializingArtifacts(t *testing.T) {
 		t.Fatalf("MkdirAll(phaseDir): %v", err)
 	}
 	rt := Runtime{Broker: deletingOutputDirBroker{}}
-	result, artifactPaths, err := rt.runPhase(context.Background(), config.PhaseConfig{
+	result, artifactPaths, warnings, err := rt.runPhase(context.Background(), config.PhaseConfig{
 		Name:       "implement",
 		Kind:       "agent",
 		Mode:       "mutate",
@@ -1151,9 +1225,12 @@ func TestRunPhaseRecreatesOutputDirBeforeMaterializingArtifacts(t *testing.T) {
 		Model:      "gpt-5.4-mini",
 		Effort:     "medium",
 		OutputFile: "implement.md",
-	}, root, phaseDir, "prompt", `{"type":"object"}`, config.Config{})
+	}, root, phaseDir, "prompt", `{"type":"object"}`, false, config.Config{})
 	if err != nil {
 		t.Fatalf("runPhase: %v", err)
+	}
+	if len(warnings) != 0 {
+		t.Fatalf("warnings = %#v", warnings)
 	}
 	if result.TaskState != "done" {
 		t.Fatalf("task state = %q", result.TaskState)
@@ -1177,6 +1254,19 @@ func TestGitDiffStatReturnsWorkingTreeSummary(t *testing.T) {
 	diff := gitDiffStat(context.Background(), root)
 	if diff == "" || !strings.Contains(diff, "main.go") {
 		t.Fatalf("diff = %q", diff)
+	}
+}
+
+func TestGitDiffStatIncludesStagedAndUntrackedChanges(t *testing.T) {
+	root := initGitRepo(t)
+	writeFile(t, filepath.Join(root, "main.go"), "package main\nfunc main() { println(\"staged\") }\n")
+	runGit(t, root, "add", "main.go")
+	writeFile(t, filepath.Join(root, "extra.txt"), "untracked\n")
+	diff := gitDiffStat(context.Background(), root)
+	for _, want := range []string{"staged diff --stat", "main.go", "untracked files", "extra.txt"} {
+		if !strings.Contains(diff, want) {
+			t.Fatalf("diff missing %q:\n%s", want, diff)
+		}
 	}
 }
 
@@ -1209,6 +1299,30 @@ func TestGitBoundedDiffTruncatesSingleLargeFile(t *testing.T) {
 	}
 	if !strings.Contains(diff, "omitted files: main.go") {
 		t.Fatalf("expected omitted file note:\n%s", diff)
+	}
+}
+
+func TestGitBoundedDiffIncludesUntrackedSnippets(t *testing.T) {
+	root := initGitRepo(t)
+	writeFile(t, filepath.Join(root, "notes.txt"), "hello from untracked file\n")
+	diff := gitBoundedDiff(context.Background(), root, 4096)
+	for _, want := range []string{"untracked notes.txt", "hello from untracked file"} {
+		if !strings.Contains(diff, want) {
+			t.Fatalf("diff missing %q:\n%s", want, diff)
+		}
+	}
+}
+
+func TestGitBoundedDiffSummarizesBinaryUntrackedFiles(t *testing.T) {
+	root := initGitRepo(t)
+	if err := os.WriteFile(filepath.Join(root, "notes.bin"), []byte{'a', 0, 'b'}, 0o644); err != nil {
+		t.Fatalf("WriteFile(notes.bin): %v", err)
+	}
+	diff := gitBoundedDiff(context.Background(), root, 4096)
+	for _, want := range []string{"untracked notes.bin", "(binary file, 3 bytes)"} {
+		if !strings.Contains(diff, want) {
+			t.Fatalf("diff missing %q:\n%s", want, diff)
+		}
 	}
 }
 
@@ -1611,13 +1725,13 @@ type requiredArtifactBroker struct{}
 func (r *requiredArtifactBroker) Check(context.Context, string) error { return nil }
 
 func (r *requiredArtifactBroker) Run(context.Context, model.Call) (json.RawMessage, error) {
-	return json.RawMessage(`{"task_state":"done","summary_md":"review summary","next_action":"none","questions":[],"warnings":[],"artifacts":{}}`), nil
+	return json.RawMessage(`{"task_state":"done","verdict":"clean","summary_md":"review summary","next_action":"none","questions":[],"warnings":[],"issues":[],"artifacts":{}}`), nil
 }
 
 type InfoResult struct {
-	Mode           string
-	ManagedRoot    string
-	FallbackReason string
+	Mode           string `json:"mode"`
+	ManagedRoot    string `json:"managed_root"`
+	FallbackReason string `json:"fallback_reason"`
 }
 
 func initGitRepo(t *testing.T) string {
@@ -1680,7 +1794,7 @@ func (b *blockingPhaseBroker) Run(_ context.Context, call model.Call) (json.RawM
 	}
 	close(b.phaseStarted)
 	<-b.releasePhase
-	return json.RawMessage(`{"task_state":"done","summary_md":"plan done","next_action":"none","questions":[],"warnings":[],"artifacts":{"plan.md":"# plan\n"}}`), nil
+	return json.RawMessage(`{"task_state":"done","verdict":"","summary_md":"plan done","next_action":"none","questions":[],"warnings":[],"artifacts":{"plan.md":"# plan\n"}}`), nil
 }
 
 type contextAwareBlockingBroker struct {
@@ -1758,15 +1872,15 @@ func (w *warningBroker) Run(_ context.Context, call model.Call) (json.RawMessage
 	w.phaseCalls++
 	switch w.phaseCalls {
 	case 1:
-		return json.RawMessage(`{"task_state":"done","summary_md":"plan","next_action":"implement","questions":[],"warnings":["plan warning"],"artifacts":{"plan.md":"# plan\n"}}`), nil
+		return json.RawMessage(`{"task_state":"done","verdict":"","summary_md":"plan","next_action":"implement","questions":[],"warnings":["plan warning"],"artifacts":{"plan.md":"# plan\n"}}`), nil
 	case 2:
-		return json.RawMessage(`{"task_state":"done","summary_md":"implement","next_action":"check","questions":[],"warnings":["implement warning"],"artifacts":{"implement.md":"# implement\n"}}`), nil
+		return json.RawMessage(`{"task_state":"done","verdict":"","summary_md":"implement","next_action":"check","questions":[],"warnings":["implement warning"],"artifacts":{"implement.md":"# implement\n"}}`), nil
 	case 3:
 		return json.RawMessage(`{"task_state":"done","verdict":"clean","summary_md":"check","next_action":"inspect","questions":[],"warnings":["check warning"],"verified_criteria":[{"criterion":"tests pass","met":true,"evidence":"verified in check"}],"artifacts":{"check.md":"# check\n"}}`), nil
 	case 4:
-		return json.RawMessage(`{"task_state":"done","summary_md":"inspect","next_action":"review","questions":[],"warnings":["inspect warning"],"artifacts":{"inspect.md":"# inspect\n"}}`), nil
+		return json.RawMessage(`{"task_state":"done","verdict":"partial","summary_md":"inspect","next_action":"review","questions":[],"warnings":["inspect warning"],"verified_criteria":[{"criterion":"tests pass","met":true,"evidence":"inspect coverage"}],"issues":[],"addressed_issues":[],"artifacts":{"inspect.md":"# inspect\n"}}`), nil
 	case 5:
-		return json.RawMessage(`{"task_state":"done","verdict":"clean","summary_md":"review","next_action":"acceptance","questions":[],"warnings":["review warning"],"verified_criteria":[{"criterion":"tests pass","met":true,"evidence":"verified in review"}],"artifacts":{"review.md":"# review\n"}}`), nil
+		return json.RawMessage(`{"task_state":"done","verdict":"clean","summary_md":"review","next_action":"acceptance","questions":[],"warnings":["review warning"],"verified_criteria":[{"criterion":"tests pass","met":true,"evidence":"verified in review"}],"issues":[],"artifacts":{"review.md":"# review\n"}}`), nil
 	default:
 		return nil, errors.New("unexpected phase call")
 	}
@@ -1787,43 +1901,27 @@ func (a *acceptanceRetryBroker) Run(_ context.Context, call model.Call) (json.Ra
 	if strings.Contains(call.SchemaJSON, `"done_when"`) {
 		return json.RawMessage(`{"goal":"goal","tasks":["task"],"done_when":["done"],"notes":[]}`), nil
 	}
-	switch call.Mode {
-	case "mutate":
-		if strings.Contains(call.Prompt, "Current phase: implement") {
-			a.implementCalls++
-		}
-		if strings.Contains(call.Prompt, "Current phase: implement") && a.implementCalls == 2 {
+	switch {
+	case strings.Contains(call.Prompt, "Current phase: implement"):
+		a.implementCalls++
+		if a.implementCalls == 2 {
 			if err := os.WriteFile(filepath.Join(call.WorkspaceRoot, "fixed.txt"), []byte("ok\n"), 0o644); err != nil {
 				return nil, err
 			}
 		}
-		return json.RawMessage(`{"task_state":"done","summary_md":"implement done","next_action":"review","questions":[],"warnings":[],"artifacts":{"implement.md":"# implement\n"}}`), nil
-	case "inspect":
-		name := "phase"
-		switch {
-		case strings.Contains(call.Prompt, "Current phase: plan"):
-			name = "plan"
-		case strings.Contains(call.Prompt, "Current phase: check"):
-			name = "check"
-		case strings.Contains(call.Prompt, "Current phase: inspect"):
-			name = "inspect"
-		case strings.Contains(call.Prompt, "Current phase: review"):
-			name = "review"
-		case strings.Contains(call.Prompt, "Current phase: fix"):
-			name = "fix"
-		}
-		switch name {
-		case "check":
-			return json.RawMessage(`{"task_state":"done","verdict":"clean","summary_md":"check done","next_action":"inspect","questions":[],"warnings":[],"verified_criteria":[{"criterion":"acceptance passes","met":true,"evidence":"check reviewed current changes"}],"artifacts":{"check.md":"# check\n"}}`), nil
-		case "inspect":
-			return json.RawMessage(`{"task_state":"done","summary_md":"inspect done","next_action":"review","questions":[],"warnings":[],"artifacts":{"inspect.md":"# inspect\n"}}`), nil
-		case "review":
-			return json.RawMessage(`{"task_state":"done","verdict":"clean","summary_md":"review done","next_action":"acceptance","questions":[],"warnings":[],"verified_criteria":[{"criterion":"acceptance passes","met":true,"evidence":"review found no blockers"}],"artifacts":{"review.md":"# review\n"}}`), nil
-		default:
-			return json.RawMessage(fmt.Sprintf(`{"task_state":"done","summary_md":"%s done","next_action":"next","questions":[],"warnings":[],"artifacts":{"%s.md":"# %s\n"}}`, name, name, name)), nil
-		}
+		return json.RawMessage(`{"task_state":"done","verdict":"","summary_md":"implement done","next_action":"review","questions":[],"warnings":[],"artifacts":{"implement.md":"# implement\n"}}`), nil
+	case strings.Contains(call.Prompt, "Current phase: check"):
+		return json.RawMessage(`{"task_state":"done","verdict":"clean","summary_md":"check done","next_action":"inspect","questions":[],"warnings":[],"verified_criteria":[{"criterion":"acceptance passes","met":true,"evidence":"check reviewed current changes"}],"artifacts":{"check.md":"# check\n"}}`), nil
+	case strings.Contains(call.Prompt, "Current phase: inspect"):
+		return json.RawMessage(`{"task_state":"done","verdict":"partial","summary_md":"inspect done","next_action":"review","questions":[],"warnings":[],"verified_criteria":[{"criterion":"acceptance passes","met":true,"evidence":"inspect reviewed the retry context"}],"issues":[],"addressed_issues":[],"artifacts":{"inspect.md":"# inspect\n"}}`), nil
+	case strings.Contains(call.Prompt, "Current phase: review"):
+		return json.RawMessage(`{"task_state":"done","verdict":"clean","summary_md":"review done","next_action":"acceptance","questions":[],"warnings":[],"verified_criteria":[{"criterion":"acceptance passes","met":true,"evidence":"review found no blockers"}],"issues":[],"artifacts":{"review.md":"# review\n"}}`), nil
+	case strings.Contains(call.Prompt, "Current phase: plan"):
+		return json.RawMessage(`{"task_state":"done","verdict":"","summary_md":"plan done","next_action":"next","questions":[],"warnings":[],"artifacts":{"plan.md":"# plan\n"}}`), nil
+	case strings.Contains(call.Prompt, "Current phase: fix"):
+		return json.RawMessage(`{"task_state":"done","verdict":"","summary_md":"fix done","next_action":"next","questions":[],"warnings":[],"addressed_issues":[],"artifacts":{"fix.md":"# fix\n"}}`), nil
 	default:
-		return nil, errors.New("unexpected mode")
+		return nil, errors.New("unexpected phase prompt")
 	}
 }
 
@@ -1842,24 +1940,24 @@ func (r *reReviewBroker) Run(_ context.Context, call model.Call) (json.RawMessag
 	}
 	switch {
 	case strings.Contains(call.Prompt, "Current phase: plan"):
-		return json.RawMessage(`{"task_state":"done","summary_md":"plan done","next_action":"implement","questions":[],"warnings":[],"artifacts":{"plan.md":"# plan\n"}}`), nil
+		return json.RawMessage(`{"task_state":"done","verdict":"","summary_md":"plan done","next_action":"implement","questions":[],"warnings":[],"artifacts":{"plan.md":"# plan\n"}}`), nil
 	case strings.Contains(call.Prompt, "Current phase: implement"):
-		return json.RawMessage(`{"task_state":"done","summary_md":"implement done","next_action":"check","questions":[],"warnings":[],"artifacts":{"implement.md":"# implement\n"}}`), nil
+		return json.RawMessage(`{"task_state":"done","verdict":"","summary_md":"implement done","next_action":"check","questions":[],"warnings":[],"artifacts":{"implement.md":"# implement\n"}}`), nil
 	case strings.Contains(call.Prompt, "Current phase: check"):
 		return json.RawMessage(`{"task_state":"done","verdict":"clean","summary_md":"check done","next_action":"inspect","questions":[],"warnings":[],"verified_criteria":[{"criterion":"fixed.txt exists","met":true,"evidence":"lightweight check"}],"artifacts":{"check.md":"# check\n"}}`), nil
 	case strings.Contains(call.Prompt, "Current phase: inspect"):
-		return json.RawMessage(`{"task_state":"done","summary_md":"inspect done","next_action":"review","questions":[],"warnings":[],"artifacts":{"inspect.md":"# inspect\n"}}`), nil
+		return json.RawMessage(`{"task_state":"done","verdict":"partial","summary_md":"inspect done","next_action":"review","questions":[],"warnings":[],"verified_criteria":[{"criterion":"fixed.txt exists","met":false,"evidence":"inspect preserved the open issue for review"}],"issues":[],"addressed_issues":[],"artifacts":{"inspect.md":"# inspect\n"}}`), nil
 	case strings.Contains(call.Prompt, "Current phase: review"):
 		r.reviewCalls++
 		if r.reviewCalls == 1 {
 			return json.RawMessage(`{"task_state":"done","verdict":"issues_found","summary_md":"review found issues","next_action":"fix","questions":[],"warnings":[],"verified_criteria":[{"criterion":"fixed.txt exists","met":false,"evidence":"file missing"}],"issues":[{"id":"R1","severity":"must_fix","file":"main.go","line":1,"excerpt":"func main() {}","description":"create fixed.txt before acceptance"}],"artifacts":{"review.md":"# review\n"}}`), nil
 		}
-		return json.RawMessage(`{"task_state":"done","verdict":"clean","summary_md":"review clean","next_action":"acceptance","questions":[],"warnings":[],"verified_criteria":[{"criterion":"fixed.txt exists","met":true,"evidence":"fixed.txt now exists"}],"artifacts":{"review.md":"# review\n"}}`), nil
+		return json.RawMessage(`{"task_state":"done","verdict":"clean","summary_md":"review clean","next_action":"acceptance","questions":[],"warnings":[],"verified_criteria":[{"criterion":"fixed.txt exists","met":true,"evidence":"fixed.txt now exists"}],"issues":[],"artifacts":{"review.md":"# review\n"}}`), nil
 	case strings.Contains(call.Prompt, "Current phase: fix"):
 		if err := os.WriteFile(filepath.Join(call.WorkspaceRoot, "fixed.txt"), []byte("ok\n"), 0o644); err != nil {
 			return nil, err
 		}
-		return json.RawMessage(`{"task_state":"done","summary_md":"fix done","next_action":"review","questions":[],"warnings":[],"addressed_issues":[{"id":"R1","resolution":"fixed","description":"created fixed.txt"}],"artifacts":{"fix.md":"# fix\n"}}`), nil
+		return json.RawMessage(`{"task_state":"done","verdict":"","summary_md":"fix done","next_action":"review","questions":[],"warnings":[],"addressed_issues":[{"id":"R1","resolution":"fixed","description":"created fixed.txt"}],"artifacts":{"fix.md":"# fix\n"}}`), nil
 	default:
 		return nil, errors.New("unexpected phase prompt")
 	}
