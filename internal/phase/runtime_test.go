@@ -828,7 +828,7 @@ func TestBuildPhasePromptSkipsHandoffOnFirstPhase(t *testing.T) {
 		Purpose:      "Shape the approach",
 		Instructions: "Plan the work",
 		OutputFile:   "plan.md",
-	}, Status{}, layout.New("/repo"), "", nil)
+	}, Status{}, layout.New("/repo"), "", nil, nil)
 	if strings.Contains(prompt, "Handoff path:") {
 		t.Fatalf("prompt should not mention handoff on first phase:\n%s", prompt)
 	}
@@ -858,7 +858,7 @@ func TestBuildPhasePromptIncludesStructuredDetailAndDiff(t *testing.T) {
 		Purpose:      "Review the result",
 		Instructions: "Review the change",
 		OutputFile:   "review.md",
-	}, Status{CompletedPhases: []string{"plan"}}, paths, "main.go | 2 ++", nil)
+	}, Status{CompletedPhases: []string{"plan"}}, paths, "main.go | 2 ++", nil, nil)
 	for _, want := range []string{
 		"## Goal",
 		"Ship the fix",
@@ -905,7 +905,7 @@ func TestBuildPhasePromptIncludesPlanArtifactForNonPlanPhases(t *testing.T) {
 		Purpose:      "Review the result",
 		Instructions: "Review the plan",
 		OutputFile:   "review.md",
-	}, Status{CompletedPhases: []string{"plan"}}, paths, "", nil)
+	}, Status{CompletedPhases: []string{"plan"}}, paths, "", nil, nil)
 	for _, want := range []string{"## Plan artifact", "P-1 ship it", "edge case"} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("prompt missing %q:\n%s", want, prompt)
@@ -954,7 +954,7 @@ func TestBuildPhasePromptIncludesPriorPhaseOutputForInspect(t *testing.T) {
 		Purpose:      "Supplement gaps",
 		Instructions: "Inspect the result",
 		OutputFile:   "inspect.md",
-	}, Status{CompletedPhases: []string{"plan", "check"}}, paths, "", nil)
+	}, Status{CompletedPhases: []string{"plan", "check"}}, paths, "", nil, nil)
 	for _, want := range []string{
 		"## Prior phase output",
 		"Phase: check",
@@ -979,7 +979,7 @@ func TestBuildPhasePromptIncludesStructuredReviewIssuesForFix(t *testing.T) {
 		Purpose:      "Address review findings",
 		Instructions: "Fix the change",
 		OutputFile:   "fix.md",
-	}, Status{CompletedPhases: []string{"plan", "review"}}, layout.New("/repo"), "main.go | 2 ++", &priorReviewContext{
+	}, Status{CompletedPhases: []string{"plan", "review"}}, layout.New("/repo"), "main.go | 2 ++", nil, &priorReviewContext{
 		PhaseName: "review",
 		Result: FinalResult{
 			Verdict: "issues_found",
@@ -1046,7 +1046,7 @@ func TestBuildPhasePromptIncludesPriorInspectContextForReview(t *testing.T) {
 		Purpose:      "Review the result",
 		Instructions: "Review the change",
 		OutputFile:   "review.md",
-	}, Status{CompletedPhases: []string{"plan", "inspect"}}, paths, "", nil)
+	}, Status{CompletedPhases: []string{"plan", "inspect"}}, paths, "", nil, nil)
 	for _, want := range []string{
 		"## Prior inspect artifact",
 		"Supplemented P-1",
@@ -1054,6 +1054,27 @@ func TestBuildPhasePromptIncludesPriorInspectContextForReview(t *testing.T) {
 		"Phase: inspect",
 		"Summary: Supplemented missing checklist coverage.",
 		"### Inspect addressed issues",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("prompt missing %q:\n%s", want, prompt)
+		}
+	}
+}
+
+func TestBuildPhasePromptIncludesEnvironmentContext(t *testing.T) {
+	prompt := buildPhasePrompt(request.Detail{RawRequest: "ship it"}, config.PhaseConfig{
+		Name:         "implement",
+		Purpose:      "Implement the change",
+		Instructions: "Implement the work",
+		OutputFile:   "implement.md",
+	}, Status{}, layout.New("/repo"), "", []string{
+		"Preferred provider `claude` is unavailable for phase `plan`.",
+		"Fallback provider `codex` will be used for this phase.",
+	}, nil)
+	for _, want := range []string{
+		"## Environment context",
+		"Preferred provider `claude` is unavailable",
+		"Fallback provider `codex` will be used",
 	} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("prompt missing %q:\n%s", want, prompt)

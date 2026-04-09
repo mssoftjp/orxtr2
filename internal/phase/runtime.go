@@ -16,6 +16,7 @@ import (
 	"github.com/mssoftjp/orxtr2/internal/config"
 	"github.com/mssoftjp/orxtr2/internal/layout"
 	"github.com/mssoftjp/orxtr2/internal/model"
+	"github.com/mssoftjp/orxtr2/internal/provider"
 	"github.com/mssoftjp/orxtr2/internal/request"
 	"github.com/mssoftjp/orxtr2/internal/router"
 	"github.com/mssoftjp/orxtr2/internal/workspace"
@@ -102,8 +103,9 @@ type RunOptions struct {
 }
 
 type phaseExecution struct {
-	Config   config.PhaseConfig
-	Warnings []string
+	Config             config.PhaseConfig
+	Warnings           []string
+	EnvironmentContext []string
 }
 
 type priorReviewContext struct {
@@ -260,7 +262,7 @@ func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) 
 		if err != nil {
 			return FinalResult{}, r.failRun(activeLayout, &status, "retryable_error", err)
 		}
-		prompt := buildPhasePrompt(detail, phaseCfg, status, activeLayout, workingTreeSummary, latestReview)
+		prompt := buildPhasePrompt(detail, phaseCfg, status, activeLayout, workingTreeSummary, execution.EnvironmentContext, latestReview)
 		if err := os.WriteFile(filepath.Join(phaseDir, "prompt.md"), []byte(prompt), 0o644); err != nil {
 			return FinalResult{}, r.failRun(activeLayout, &status, "retryable_error", err)
 		}
@@ -453,12 +455,17 @@ func (r Runtime) resolvePhaseExecution(ctx context.Context, phaseCfg config.Phas
 		return phaseExecution{Config: selected}, nil
 	} else {
 		warning := fmt.Sprintf("phase %s preferred provider %s unavailable; trying fallback %s: %s", phaseCfg.Name, phaseCfg.Provider, phaseCfg.Fallback.Provider, err)
+		primaryStatus := provider.StatusFromError(err)
 		if fallbackErr := r.Broker.Check(ctx, phaseCfg.Fallback.Provider); fallbackErr == nil {
 			selected.Provider = phaseCfg.Fallback.Provider
 			selected.Model = phaseCfg.Fallback.Model
 			selected.Effort = phaseCfg.Fallback.Effort
 			selected.Fallback = nil
-			return phaseExecution{Config: selected, Warnings: []string{warning}}, nil
+			return phaseExecution{
+				Config:             selected,
+				Warnings:           []string{warning},
+				EnvironmentContext: buildEnvironmentContext(phaseCfg, primaryStatus, phaseCfg.Fallback.Provider),
+			}, nil
 		} else {
 			return phaseExecution{}, fmt.Errorf("%s; fallback %s is also unavailable: %w", warning, phaseCfg.Fallback.Provider, fallbackErr)
 		}
@@ -598,7 +605,7 @@ func chooseAcceptance(cond bool, yes, no string) string {
 	return no
 }
 
-func buildPhasePrompt(detail request.Detail, phaseCfg config.PhaseConfig, status Status, paths layout.Layout, workingTreeSummary string, latestReview *priorReviewContext) string {
+func buildPhasePrompt(detail request.Detail, phaseCfg config.PhaseConfig, status Status, paths layout.Layout, workingTreeSummary string, environmentContext []string, latestReview *priorReviewContext) string {
 	var sections []string
 	sections = append(sections, "# orxtr2 phase")
 	sections = append(sections, fmt.Sprintf("Current phase: %s", phaseCfg.Name))
@@ -607,6 +614,12 @@ func buildPhasePrompt(detail request.Detail, phaseCfg config.PhaseConfig, status
 	sections = append(sections, fmt.Sprintf("Required artifact: %s (return it in artifacts with this exact filename)", phaseCfg.OutputFile))
 	sections = append(sections, "Artifact rule: do not create or modify that artifact file in the workspace root; return it only via the structured artifacts field so orxtr2 can materialize it under .orxtr2/current/phases/.")
 	sections = append(sections, "Workspace hygiene: do not leave generated binaries, scratch notes, or temporary files in the repository tree. If you run build commands that would create local outputs, use a temporary output path or remove the artifact before finishing.")
+	if len(environmentContext) > 0 {
+		sections = append(sections, "", "## Environment context")
+		for _, line := range environmentContext {
+			sections = append(sections, "- "+line)
+		}
+	}
 	sections = append(sections, "", "## Goal", firstNonEmpty(detail.Goal, detail.RawRequest))
 	if len(detail.Tasks) > 0 {
 		sections = append(sections, "", "## Tasks")
@@ -736,6 +749,26 @@ func buildPhasePrompt(detail request.Detail, phaseCfg config.PhaseConfig, status
 		sections = append(sections, fmt.Sprintf("Handoff path: %s", paths.HandoffPath))
 	}
 	return strings.TrimSpace(strings.Join(sections, "\n")) + "\n"
+}
+
+func buildEnvironmentContext(phaseCfg config.PhaseConfig, status provider.Status, fallbackProvider string) []string {
+	if status.OK {
+		return nil
+	}
+	lines := []string{
+		fmt.Sprintf("Preferred provider `%s` is unavailable for phase `%s`.", phaseCfg.Provider, phaseCfg.Name),
+		fmt.Sprintf("Reason: %s", provider.HumanStatus(status)),
+		fmt.Sprintf("Fallback provider `%s` will be used for this phase.", fallbackProvider),
+	}
+	switch status.Origin {
+	case "network":
+		lines = append(lines, "Implication: external provider calls from this environment may be unreliable; prefer local verification when possible.")
+	case "sandbox":
+		lines = append(lines, "Implication: this environment has local permission or sandbox restrictions; avoid assuming blocked commands will succeed without adjustment.")
+	case "auth":
+		lines = append(lines, "Implication: the preferred provider is not authenticated in this environment; continue with the fallback provider.")
+	}
+	return lines
 }
 
 func buildHandoff(detail request.Detail, phaseCfg config.PhaseConfig, result FinalResult, artifacts []string) string {

@@ -23,23 +23,35 @@ type DiagnosticKind string
 const (
 	DiagnosticMissingBinary    DiagnosticKind = "missing_binary"
 	DiagnosticAuth             DiagnosticKind = "auth"
+	DiagnosticNetwork          DiagnosticKind = "network"
+	DiagnosticSandbox          DiagnosticKind = "sandbox"
 	DiagnosticCapability       DiagnosticKind = "capability"
 	DiagnosticInvocation       DiagnosticKind = "cli_invocation"
 	DiagnosticRepoCheck        DiagnosticKind = "repo_check"
 	DiagnosticStructuredOutput DiagnosticKind = "structured_output"
 )
 
+type ErrorAxis struct {
+	Origin    string `json:"origin"`
+	Transient bool   `json:"transient"`
+	Scope     string `json:"scope"`
+}
+
 type DiagnosticError struct {
 	Provider string
 	Kind     DiagnosticKind
 	Summary  string
 	Detail   string
+	Axis     ErrorAxis
 }
 
 type Status struct {
 	Provider   string `json:"provider"`
 	OK         bool   `json:"ok"`
 	Kind       string `json:"kind"`
+	Origin     string `json:"origin"`
+	Transient  bool   `json:"transient"`
+	Scope      string `json:"scope"`
 	Summary    string `json:"summary"`
 	Detail     string `json:"detail"`
 	NextAction string `json:"next_action"`
@@ -62,6 +74,14 @@ func (e *DiagnosticError) DiagnosticInfo() map[string]any {
 	info := map[string]any{
 		"provider": e.Provider,
 		"kind":     string(e.Kind),
+		"origin":   firstNonEmpty(e.Axis.Origin, axisForKind(e.Kind).Origin),
+		"transient": func() bool {
+			if e.Axis.Origin != "" || e.Axis.Scope != "" || e.Axis.Transient {
+				return e.Axis.Transient
+			}
+			return axisForKind(e.Kind).Transient
+		}(),
+		"scope":   firstNonEmpty(e.Axis.Scope, axisForKind(e.Kind).Scope),
 		"summary":  e.Summary,
 		"detail":   e.Detail,
 	}
@@ -87,15 +107,26 @@ func StatusFromError(err error) Status {
 	if errors.As(err, &diag) {
 		status.Provider = diag.Provider
 		status.Kind = string(diag.Kind)
+		axis := diag.Axis
+		if axis.Origin == "" && axis.Scope == "" && !axis.Transient {
+			axis = axisForKind(diag.Kind)
+		}
+		status.Origin = axis.Origin
+		status.Transient = axis.Transient
+		status.Scope = axis.Scope
 		status.Summary = diag.Summary
 		status.Detail = diag.Detail
-		status.NextAction = nextActionForStatus(diag.Provider, diag.Kind)
+		status.NextAction = nextActionForStatus(diag.Provider, status)
 		return status
 	}
+	axis := axisForKind(DiagnosticInvocation)
 	status.Kind = string(DiagnosticInvocation)
+	status.Origin = axis.Origin
+	status.Transient = axis.Transient
+	status.Scope = axis.Scope
 	status.Summary = "provider check failed"
 	status.Detail = err.Error()
-	status.NextAction = nextActionForStatus("", DiagnosticInvocation)
+	status.NextAction = nextActionForStatus("", status)
 	return status
 }
 
@@ -109,6 +140,10 @@ func HumanStatus(status Status) string {
 		return fmt.Sprintf("missing CLI binary for %s (%s)", providerName, status.Detail)
 	case string(DiagnosticAuth):
 		return firstNonEmpty(fmt.Sprintf("authentication required for %s; %s: %s", providerName, loginAction(status.Provider), status.Detail), status.Summary)
+	case string(DiagnosticNetwork):
+		return firstNonEmpty(fmt.Sprintf("%s connectivity failed; external provider calls are unavailable from this environment: %s", providerName, status.Detail), status.Summary)
+	case string(DiagnosticSandbox):
+		return firstNonEmpty(fmt.Sprintf("%s hit sandbox or local permission restrictions: %s", providerName, status.Detail), status.Summary)
 	case string(DiagnosticCapability):
 		return firstNonEmpty(fmt.Sprintf("%s CLI lacks the required flags or capabilities: %s", providerName, status.Detail), status.Summary)
 	case string(DiagnosticRepoCheck):
@@ -120,23 +155,58 @@ func HumanStatus(status Status) string {
 	}
 }
 
-func nextActionForStatus(provider string, kind DiagnosticKind) string {
-	switch kind {
-	case DiagnosticMissingBinary:
+func nextActionForStatus(provider string, status Status) string {
+	switch status.Kind {
+	case string(DiagnosticMissingBinary):
 		return fmt.Sprintf("install the %s CLI and ensure it is on PATH", firstNonEmpty(provider, "provider"))
-	case DiagnosticAuth:
+	case string(DiagnosticAuth):
 		return loginAction(provider) + " and retry"
-	case DiagnosticCapability:
+	case string(DiagnosticNetwork):
+		return "retry outside restricted environments or restore network connectivity, then run the provider check again"
+	case string(DiagnosticSandbox):
+		return "rerun in an environment without sandbox or local permission restrictions, or adjust the command to avoid the blocked operation"
+	case string(DiagnosticCapability):
 		return fmt.Sprintf("upgrade the %s CLI to a version that supports the required structured output flags", firstNonEmpty(provider, "provider"))
-	case DiagnosticRepoCheck:
+	case string(DiagnosticRepoCheck):
 		return "run inside a git repository or keep repo-check bypass enabled for this call"
-	case DiagnosticStructuredOutput:
+	case string(DiagnosticStructuredOutput):
 		if provider == "claude" {
 			return "verify the claude CLI supports --print, --output-format, --json-schema, and --permission-mode"
 		}
 		return "verify the codex CLI supports --output-schema and --output-last-message"
 	default:
 		return "retry the provider command and inspect stderr details if it still fails"
+	}
+}
+
+func axisForKind(kind DiagnosticKind) ErrorAxis {
+	switch kind {
+	case DiagnosticMissingBinary:
+		return ErrorAxis{Origin: "missing_binary", Transient: false, Scope: "configuration"}
+	case DiagnosticAuth:
+		return ErrorAxis{Origin: "auth", Transient: false, Scope: "configuration"}
+	case DiagnosticNetwork:
+		return ErrorAxis{Origin: "network", Transient: true, Scope: "environment"}
+	case DiagnosticSandbox:
+		return ErrorAxis{Origin: "sandbox", Transient: false, Scope: "environment"}
+	case DiagnosticCapability:
+		return ErrorAxis{Origin: "capability", Transient: false, Scope: "provider"}
+	case DiagnosticRepoCheck:
+		return ErrorAxis{Origin: "repo_check", Transient: false, Scope: "configuration"}
+	case DiagnosticStructuredOutput:
+		return ErrorAxis{Origin: "structured_output", Transient: false, Scope: "provider"}
+	default:
+		return ErrorAxis{Origin: "invocation", Transient: false, Scope: "provider"}
+	}
+}
+
+func newDiagnosticError(provider string, kind DiagnosticKind, summary, detail string) *DiagnosticError {
+	return &DiagnosticError{
+		Provider: provider,
+		Kind:     kind,
+		Summary:  summary,
+		Detail:   detail,
+		Axis:     axisForKind(kind),
 	}
 }
 
@@ -147,7 +217,7 @@ func (CLIBroker) Check(ctx context.Context, provider string) error {
 	}
 	path, err := exec.LookPath(command)
 	if err != nil {
-		return &DiagnosticError{Provider: provider, Kind: DiagnosticMissingBinary, Summary: "provider binary not found", Detail: command}
+		return newDiagnosticError(provider, DiagnosticMissingBinary, "provider binary not found", command)
 	}
 	if provider == "claude" {
 		return checkClaude(ctx, path)
@@ -156,7 +226,7 @@ func (CLIBroker) Check(ctx context.Context, provider string) error {
 	defer cancel()
 	tempRoot, err := os.MkdirTemp("", "orxtr2-preflight-")
 	if err != nil {
-		return &DiagnosticError{Provider: provider, Kind: DiagnosticInvocation, Summary: "provider preflight setup failed", Detail: err.Error()}
+		return newDiagnosticError(provider, DiagnosticInvocation, "provider preflight setup failed", err.Error())
 	}
 	defer func() {
 		_ = os.RemoveAll(tempRoot)
@@ -177,25 +247,49 @@ func (CLIBroker) Check(ctx context.Context, provider string) error {
 		OK bool `json:"ok"`
 	}
 	if json.Unmarshal(raw, &result) != nil || !result.OK {
-		return &DiagnosticError{Provider: provider, Kind: DiagnosticStructuredOutput, Summary: "provider preflight returned unexpected output", Detail: path}
+		return newDiagnosticError(provider, DiagnosticStructuredOutput, "provider preflight returned unexpected output", path)
 	}
 	return nil
 }
 
-func (CLIBroker) Run(ctx context.Context, call model.Call) (json.RawMessage, error) {
+func (b CLIBroker) Run(ctx context.Context, call model.Call) (json.RawMessage, error) {
+	raw, err := b.runOnce(ctx, call)
+	if err == nil {
+		return raw, nil
+	}
+	var diag *DiagnosticError
+	if !errors.As(err, &diag) {
+		return nil, err
+	}
+	switch diag.Kind {
+	case DiagnosticRepoCheck:
+		if !call.AllowOutsideGit {
+			retried := call
+			retried.AllowOutsideGit = true
+			return b.runOnce(ctx, retried)
+		}
+	case DiagnosticNetwork:
+		if diag.Axis.Transient && strings.TrimSpace(call.Mode) != "mutate" {
+			return b.runOnce(ctx, call)
+		}
+	}
+	return nil, err
+}
+
+func (CLIBroker) runOnce(ctx context.Context, call model.Call) (json.RawMessage, error) {
 	command, err := resolveCommand(call.Provider)
 	if err != nil {
 		return nil, err
 	}
 	if _, err := exec.LookPath(command); err != nil {
-		return nil, &DiagnosticError{Provider: call.Provider, Kind: DiagnosticMissingBinary, Summary: "provider binary not found", Detail: command}
+		return nil, newDiagnosticError(call.Provider, DiagnosticMissingBinary, "provider binary not found", command)
 	}
 	if call.Provider == "claude" {
 		return runClaude(ctx, command, call)
 	}
 	schemaPath, resultPath, ioDir, cleanup, err := prepareCodexFiles(call)
 	if err != nil {
-		return nil, &DiagnosticError{Provider: call.Provider, Kind: DiagnosticInvocation, Summary: "provider I/O setup failed", Detail: err.Error()}
+		return nil, newDiagnosticError(call.Provider, DiagnosticInvocation, "provider I/O setup failed", err.Error())
 	}
 	defer cleanup()
 	args := commandArgs(call, schemaPath, resultPath, ioDir)
@@ -223,21 +317,21 @@ func (CLIBroker) Run(ctx context.Context, call model.Call) (json.RawMessage, err
 	}
 	if raw, err := os.ReadFile(resultPath); err == nil {
 		if len(bytes.TrimSpace(raw)) != 0 {
-			return nil, &DiagnosticError{Provider: call.Provider, Kind: DiagnosticStructuredOutput, Summary: "provider wrote invalid JSON to result file", Detail: resultPath}
+			return nil, newDiagnosticError(call.Provider, DiagnosticStructuredOutput, "provider wrote invalid JSON to result file", resultPath)
 		}
 	} else if !os.IsNotExist(err) {
-		return nil, &DiagnosticError{Provider: call.Provider, Kind: DiagnosticStructuredOutput, Summary: "provider result file could not be read", Detail: err.Error()}
+		return nil, newDiagnosticError(call.Provider, DiagnosticStructuredOutput, "provider result file could not be read", err.Error())
 	} else {
-		return nil, &DiagnosticError{Provider: call.Provider, Kind: DiagnosticStructuredOutput, Summary: "provider did not write the expected result file", Detail: resultPath}
+		return nil, newDiagnosticError(call.Provider, DiagnosticStructuredOutput, "provider did not write the expected result file", resultPath)
 	}
 	out := bytes.TrimSpace(stdout.Bytes())
 	if len(out) != 0 && json.Valid(out) {
 		return out, nil
 	}
 	if len(out) != 0 {
-		return nil, &DiagnosticError{Provider: call.Provider, Kind: DiagnosticStructuredOutput, Summary: "provider printed non-JSON output", Detail: strings.TrimSpace(string(out))}
+		return nil, newDiagnosticError(call.Provider, DiagnosticStructuredOutput, "provider printed non-JSON output", strings.TrimSpace(string(out)))
 	}
-	return nil, &DiagnosticError{Provider: call.Provider, Kind: DiagnosticStructuredOutput, Summary: "provider returned empty structured output", Detail: strings.TrimSpace(stderr.String())}
+	return nil, newDiagnosticError(call.Provider, DiagnosticStructuredOutput, "provider returned empty structured output", strings.TrimSpace(stderr.String()))
 }
 
 func readCodexResultFile(resultPath string) (json.RawMessage, bool) {
@@ -394,19 +488,62 @@ func classifyCLIError(provider string, runErr error, stderr, stdout string) erro
 	lower := strings.ToLower(detail)
 	switch {
 	case errors.Is(runErr, context.DeadlineExceeded), strings.Contains(lower, "timed out"):
-		return &DiagnosticError{Provider: provider, Kind: DiagnosticInvocation, Summary: "provider command timed out", Detail: detail}
-	case strings.Contains(lower, "auth"), strings.Contains(lower, "login"), strings.Contains(lower, "unauthorized"), strings.Contains(lower, "permission denied"), strings.Contains(lower, "api key"):
-		return &DiagnosticError{Provider: provider, Kind: DiagnosticAuth, Summary: "provider authentication failed", Detail: detail}
+		diag := newDiagnosticError(provider, DiagnosticInvocation, "provider command timed out", detail)
+		diag.Axis.Transient = true
+		return diag
+	case strings.Contains(lower, "auth"), strings.Contains(lower, "login"), strings.Contains(lower, "unauthorized"), strings.Contains(lower, "api key"), strings.Contains(lower, "forbidden"), strings.Contains(lower, "permission denied"):
+		return newDiagnosticError(provider, DiagnosticAuth, "provider authentication failed", detail)
 	case strings.Contains(lower, "git repository"), strings.Contains(lower, "not a git repository"), strings.Contains(lower, "repo check"), strings.Contains(lower, "repository check"):
-		return &DiagnosticError{Provider: provider, Kind: DiagnosticRepoCheck, Summary: "provider repository check failed", Detail: detail}
+		return newDiagnosticError(provider, DiagnosticRepoCheck, "provider repository check failed", detail)
 	case strings.Contains(lower, "unknown option"), strings.Contains(lower, "unknown flag"), strings.Contains(lower, "unsupported"), strings.Contains(lower, "not supported"):
-		return &DiagnosticError{Provider: provider, Kind: DiagnosticCapability, Summary: "provider CLI does not support the required flags", Detail: detail}
+		return newDiagnosticError(provider, DiagnosticCapability, "provider CLI does not support the required flags", detail)
+	case looksLikeNetworkFailure(lower):
+		return newDiagnosticError(provider, DiagnosticNetwork, "provider connectivity failed", detail)
+	case looksLikeSandboxFailure(lower):
+		return newDiagnosticError(provider, DiagnosticSandbox, "provider command hit sandbox or local permission restrictions", detail)
 	default:
 		if detail == "" {
 			detail = runErr.Error()
 		}
-		return &DiagnosticError{Provider: provider, Kind: DiagnosticInvocation, Summary: "provider command failed", Detail: detail}
+		return newDiagnosticError(provider, DiagnosticInvocation, "provider command failed", detail)
 	}
+}
+
+func looksLikeNetworkFailure(detail string) bool {
+	for _, marker := range []string{
+		"failed to lookup address information",
+		"nodename nor servname provided",
+		"name or service not known",
+		"temporary failure in name resolution",
+		"no such host",
+		"network is unreachable",
+		"network unreachable",
+		"error sending request",
+		"failed to connect to websocket",
+		"connection refused",
+		"connection reset",
+		"connection timed out",
+		"stream disconnected before completion",
+	} {
+		if strings.Contains(detail, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func looksLikeSandboxFailure(detail string) bool {
+	for _, marker := range []string{
+		"operation not permitted",
+		"read-only file system",
+		"sandbox restriction",
+		"access is denied",
+	} {
+		if strings.Contains(detail, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 func codexErrorDetail(stdout string) string {
@@ -437,25 +574,25 @@ func codexErrorDetail(stdout string) string {
 func checkClaude(ctx context.Context, commandPath string) error {
 	authOut, err := exec.CommandContext(ctx, commandPath, "auth", "status").CombinedOutput()
 	if err != nil {
-		return &DiagnosticError{Provider: "claude", Kind: DiagnosticAuth, Summary: "provider authentication failed", Detail: strings.TrimSpace(string(authOut))}
+		return newDiagnosticError("claude", DiagnosticAuth, "provider authentication failed", strings.TrimSpace(string(authOut)))
 	}
 	var authStatus struct {
 		LoggedIn bool `json:"loggedIn"`
 	}
 	if err := json.Unmarshal(bytes.TrimSpace(authOut), &authStatus); err != nil {
-		return &DiagnosticError{Provider: "claude", Kind: DiagnosticCapability, Summary: "provider auth status returned unexpected output", Detail: strings.TrimSpace(string(authOut))}
+		return newDiagnosticError("claude", DiagnosticCapability, "provider auth status returned unexpected output", strings.TrimSpace(string(authOut)))
 	}
 	if !authStatus.LoggedIn {
-		return &DiagnosticError{Provider: "claude", Kind: DiagnosticAuth, Summary: "provider authentication failed", Detail: "claude auth status reports logged out"}
+		return newDiagnosticError("claude", DiagnosticAuth, "provider authentication failed", "claude auth status reports logged out")
 	}
 	helpOut, err := exec.CommandContext(ctx, commandPath, "--help").CombinedOutput()
 	if err != nil {
-		return &DiagnosticError{Provider: "claude", Kind: DiagnosticCapability, Summary: "provider CLI help failed", Detail: strings.TrimSpace(string(helpOut))}
+		return newDiagnosticError("claude", DiagnosticCapability, "provider CLI help failed", strings.TrimSpace(string(helpOut)))
 	}
 	helpText := string(helpOut)
 	for _, flag := range []string{"--print", "--output-format", "--json-schema", "--permission-mode"} {
 		if !strings.Contains(helpText, flag) {
-			return &DiagnosticError{Provider: "claude", Kind: DiagnosticCapability, Summary: "provider CLI does not support the required flags", Detail: "missing " + flag}
+			return newDiagnosticError("claude", DiagnosticCapability, "provider CLI does not support the required flags", "missing "+flag)
 		}
 	}
 	return nil
@@ -478,9 +615,9 @@ func runClaude(ctx context.Context, command string, call model.Call) (json.RawMe
 	}
 	out := strings.TrimSpace(stdout.String())
 	if out != "" {
-		return nil, &DiagnosticError{Provider: call.Provider, Kind: DiagnosticStructuredOutput, Summary: "provider returned no structured output", Detail: out}
+		return nil, newDiagnosticError(call.Provider, DiagnosticStructuredOutput, "provider returned no structured output", out)
 	}
-	return nil, &DiagnosticError{Provider: call.Provider, Kind: DiagnosticStructuredOutput, Summary: "provider returned empty structured output", Detail: strings.TrimSpace(stderr.String())}
+	return nil, newDiagnosticError(call.Provider, DiagnosticStructuredOutput, "provider returned empty structured output", strings.TrimSpace(stderr.String()))
 }
 
 func claudeCommandArgs(call model.Call) []string {

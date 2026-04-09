@@ -382,6 +382,180 @@ exit 1
 	}
 }
 
+func TestCLIBrokerRunRetriesWithRepoCheckBypass(t *testing.T) {
+	binDir := t.TempDir()
+	script := filepath.Join(binDir, "codex")
+	counter := filepath.Join(t.TempDir(), "count")
+	body := `#!/bin/sh
+set -eu
+result_path=""
+skip_repo_check="0"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --output-last-message)
+      result_path="$2"
+      shift 2
+      ;;
+    --skip-git-repo-check)
+      skip_repo_check="1"
+      shift
+      ;;
+    *)
+      shift
+      ;;
+  esac
+done
+count=0
+if [ -f "` + counter + `" ]; then
+  count=$(cat "` + counter + `")
+fi
+count=$((count+1))
+printf '%s' "$count" >"` + counter + `"
+if [ "$skip_repo_check" != "1" ]; then
+  echo "not a git repository" >&2
+  exit 1
+fi
+printf '{"task_state":"done","verdict":"","summary_md":"repo_check_recovered","next_action":"none","questions":[],"warnings":[]}' >"$result_path"
+`
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	raw, err := (CLIBroker{}).Run(context.Background(), model.Call{
+		Provider:      "codex",
+		Mode:          "inspect",
+		Prompt:        "ignored",
+		WorkspaceRoot: t.TempDir(),
+		OutputDir:     t.TempDir(),
+		SchemaJSON:    `{"type":"object","additionalProperties":false}`,
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := string(raw); !strings.Contains(got, `"summary_md":"repo_check_recovered"`) {
+		t.Fatalf("raw = %s", got)
+	}
+	count, err := os.ReadFile(counter)
+	if err != nil {
+		t.Fatalf("ReadFile(counter): %v", err)
+	}
+	if string(count) != "2" {
+		t.Fatalf("attempt count = %q, want 2", string(count))
+	}
+}
+
+func TestCLIBrokerRunRetriesTransientNetworkFailure(t *testing.T) {
+	binDir := t.TempDir()
+	script := filepath.Join(binDir, "codex")
+	counter := filepath.Join(t.TempDir(), "count")
+	body := `#!/bin/sh
+set -eu
+result_path=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --output-last-message)
+      result_path="$2"
+      shift 2
+      ;;
+    *)
+      shift
+      ;;
+  esac
+done
+count=0
+if [ -f "` + counter + `" ]; then
+  count=$(cat "` + counter + `")
+fi
+count=$((count+1))
+printf '%s' "$count" >"` + counter + `"
+if [ "$count" = "1" ]; then
+  echo "failed to lookup address information" >&2
+  exit 1
+fi
+printf '{"task_state":"done","verdict":"","summary_md":"network_recovered","next_action":"none","questions":[],"warnings":[]}' >"$result_path"
+`
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	raw, err := (CLIBroker{}).Run(context.Background(), model.Call{
+		Provider:      "codex",
+		Mode:          "inspect",
+		Prompt:        "ignored",
+		WorkspaceRoot: t.TempDir(),
+		OutputDir:     t.TempDir(),
+		SchemaJSON:    `{"type":"object","additionalProperties":false}`,
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := string(raw); !strings.Contains(got, `"summary_md":"network_recovered"`) {
+		t.Fatalf("raw = %s", got)
+	}
+	count, err := os.ReadFile(counter)
+	if err != nil {
+		t.Fatalf("ReadFile(counter): %v", err)
+	}
+	if string(count) != "2" {
+		t.Fatalf("attempt count = %q, want 2", string(count))
+	}
+}
+
+func TestCLIBrokerRunDoesNotRetryTransientNetworkFailureForMutate(t *testing.T) {
+	binDir := t.TempDir()
+	script := filepath.Join(binDir, "codex")
+	counter := filepath.Join(t.TempDir(), "count")
+	body := `#!/bin/sh
+set -eu
+result_path=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --output-last-message)
+      result_path="$2"
+      shift 2
+      ;;
+    *)
+      shift
+      ;;
+  esac
+done
+count=0
+if [ -f "` + counter + `" ]; then
+  count=$(cat "` + counter + `")
+fi
+count=$((count+1))
+printf '%s' "$count" >"` + counter + `"
+echo "failed to lookup address information" >&2
+exit 1
+`
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	_, err := (CLIBroker{}).Run(context.Background(), model.Call{
+		Provider:      "codex",
+		Mode:          "mutate",
+		Prompt:        "ignored",
+		WorkspaceRoot: t.TempDir(),
+		OutputDir:     t.TempDir(),
+		SchemaJSON:    `{"type":"object","additionalProperties":false}`,
+	})
+	var diag *DiagnosticError
+	if !errors.As(err, &diag) {
+		t.Fatalf("expected DiagnosticError, got %v", err)
+	}
+	if diag.Kind != DiagnosticNetwork {
+		t.Fatalf("kind = %q", diag.Kind)
+	}
+	count, readErr := os.ReadFile(counter)
+	if readErr != nil {
+		t.Fatalf("ReadFile(counter): %v", readErr)
+	}
+	if string(count) != "1" {
+		t.Fatalf("attempt count = %q, want 1", string(count))
+	}
+}
+
 func TestCLIBrokerRunClassifiesMissingStructuredOutput(t *testing.T) {
 	binDir := t.TempDir()
 	script := filepath.Join(binDir, "codex")
@@ -408,6 +582,57 @@ exit 0
 	}
 	if got := StatusFromError(diag).NextAction; !strings.Contains(got, "--output-schema") {
 		t.Fatalf("next action = %q", got)
+	}
+}
+
+func TestClassifyCLIErrorRecognizesNetworkFailure(t *testing.T) {
+	err := classifyCLIError("codex", errors.New("boom"), "failed to lookup address information", "")
+	var diag *DiagnosticError
+	if !errors.As(err, &diag) {
+		t.Fatalf("expected DiagnosticError, got %v", err)
+	}
+	if diag.Kind != DiagnosticNetwork {
+		t.Fatalf("kind = %q", diag.Kind)
+	}
+	status := StatusFromError(diag)
+	if status.Origin != "network" || !status.Transient || status.Scope != "environment" {
+		t.Fatalf("status = %+v", status)
+	}
+	if !strings.Contains(status.NextAction, "network connectivity") {
+		t.Fatalf("next action = %q", status.NextAction)
+	}
+}
+
+func TestClassifyCLIErrorRecognizesSandboxFailure(t *testing.T) {
+	err := classifyCLIError("codex", errors.New("boom"), "Operation not permitted", "")
+	var diag *DiagnosticError
+	if !errors.As(err, &diag) {
+		t.Fatalf("expected DiagnosticError, got %v", err)
+	}
+	if diag.Kind != DiagnosticSandbox {
+		t.Fatalf("kind = %q", diag.Kind)
+	}
+	status := StatusFromError(diag)
+	if status.Origin != "sandbox" || status.Scope != "environment" {
+		t.Fatalf("status = %+v", status)
+	}
+	if !strings.Contains(HumanStatus(status), "sandbox") {
+		t.Fatalf("human status = %q", HumanStatus(status))
+	}
+}
+
+func TestClassifyCLIErrorTreatsPermissionDeniedAsAuth(t *testing.T) {
+	err := classifyCLIError("codex", errors.New("boom"), "permission denied", "")
+	var diag *DiagnosticError
+	if !errors.As(err, &diag) {
+		t.Fatalf("expected DiagnosticError, got %v", err)
+	}
+	if diag.Kind != DiagnosticAuth {
+		t.Fatalf("kind = %q", diag.Kind)
+	}
+	status := StatusFromError(diag)
+	if status.Origin != "auth" || status.Scope != "configuration" {
+		t.Fatalf("status = %+v", status)
 	}
 }
 
