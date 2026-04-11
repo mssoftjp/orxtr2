@@ -273,10 +273,9 @@ func (b CLIBroker) Run(ctx context.Context, call model.Call) (json.RawMessage, e
 			retried.AllowOutsideGit = true
 			return b.runOnce(ctx, retried)
 		}
-	case DiagnosticNetwork:
-		if diag.Axis.Transient && strings.TrimSpace(call.Mode) != "mutate" {
-			return b.runOnce(ctx, call)
-		}
+	}
+	if diag.Axis.Transient && strings.TrimSpace(call.Mode) != "mutate" {
+		return b.runOnce(ctx, call)
 	}
 	return nil, err
 }

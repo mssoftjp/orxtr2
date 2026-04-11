@@ -657,6 +657,63 @@ exit 1
 	}
 }
 
+func TestCLIBrokerRunRetriesTransientTimeoutForNonMutate(t *testing.T) {
+	binDir := t.TempDir()
+	script := filepath.Join(binDir, "codex")
+	counter := filepath.Join(t.TempDir(), "count")
+	body := `#!/bin/sh
+set -eu
+result_path=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --output-last-message)
+      result_path="$2"
+      shift 2
+      ;;
+    *)
+      shift
+      ;;
+  esac
+done
+count=0
+if [ -f "` + counter + `" ]; then
+  count=$(cat "` + counter + `")
+fi
+count=$((count+1))
+printf '%s' "$count" >"` + counter + `"
+if [ "$count" = "1" ]; then
+  echo "timed out" >&2
+  exit 1
+fi
+printf '{"task_state":"done","verdict":"","summary_md":"timeout_recovered","next_action":"none","questions":[],"warnings":[]}' >"$result_path"
+`
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	raw, err := (CLIBroker{}).Run(context.Background(), model.Call{
+		Provider:      "codex",
+		Mode:          "inspect",
+		Prompt:        "ignored",
+		WorkspaceRoot: t.TempDir(),
+		OutputDir:     t.TempDir(),
+		SchemaJSON:    `{"type":"object","additionalProperties":false}`,
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := string(raw); !strings.Contains(got, `"summary_md":"timeout_recovered"`) {
+		t.Fatalf("raw = %s", got)
+	}
+	count, err := os.ReadFile(counter)
+	if err != nil {
+		t.Fatalf("ReadFile(counter): %v", err)
+	}
+	if string(count) != "2" {
+		t.Fatalf("attempt count = %q, want 2", string(count))
+	}
+}
+
 func TestCLIBrokerRunClassifiesMissingStructuredOutput(t *testing.T) {
 	binDir := t.TempDir()
 	script := filepath.Join(binDir, "codex")

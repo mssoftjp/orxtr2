@@ -337,4 +337,4 @@ func findPhase(phases []config.PhaseConfig, name string) (config.PhaseConfig, bo
 	return config.PhaseConfig{}, false
 }
 
-const decisionSchema = `{"type":"object","additionalProperties":false,"properties":{"decision":{"type":"string","enum":["continue","done","needs_input","blocked","retryable_error"]},"next_phase":{"type":"string"},"reason":{"type":"string"},"reason_code":{"type":"string"},"questions":{"type":"array","items":{"type":"string"}}},"required":["decision","next_phase","reason","questions"]}`
+const decisionSchema = `{"type":"object","additionalProperties":false,"properties":{"decision":{"type":"string","enum":["continue","done","needs_input","blocked","retryable_error"]},"next_phase":{"type":"string"},"reason":{"type":"string"},"reason_code":{"type":"string"},"questions":{"type":"array","items":{"type":"string"}}},"required":["decision","next_phase","reason","reason_code","questions"]}`

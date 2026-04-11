@@ -230,6 +230,7 @@ func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) 
 	activeLayout := runLayout
 
 	nextPhase := resolvedPhases[0].Name
+	semanticRetried := map[string]bool{}
 	var final FinalResult
 	for step := 1; step <= totalCap; step++ {
 		if ctx.Err() != nil {
@@ -291,12 +292,24 @@ func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) 
 			return FinalResult{}, r.failRun(activeLayout, &status, "retryable_error", err)
 		}
 		status.Warnings = append(status.Warnings, phaseRunWarnings...)
-		if warnings := validatePhaseResult(phaseCfg, detail, &result, latestReview); len(warnings) > 0 {
-			status.Warnings = append(status.Warnings, warnings...)
+		validationWarnings, semanticRetry := validatePhaseResult(phaseCfg, detail, &result, latestReview)
+		if len(validationWarnings) > 0 {
+			status.Warnings = append(status.Warnings, validationWarnings...)
 		}
 		resultPath := filepath.Join(phaseDir, "result.json")
 		if err := activeLayout.WriteJSON(resultPath, result); err != nil {
 			return FinalResult{}, r.failRun(activeLayout, &status, "retryable_error", err)
+		}
+		if semanticRetry && !semanticRetried[phaseCfg.Name] && status.PhaseRuns[phaseCfg.Name] < phaseCfg.MaxRuns {
+			semanticRetried[phaseCfg.Name] = true
+			status.Warnings = append(status.Warnings, fmt.Sprintf("phase %s: semantic validation failed; retrying (%d/%d)", phaseCfg.Name, status.PhaseRuns[phaseCfg.Name], phaseCfg.MaxRuns))
+			// Roll back the failed attempt: decrement PhaseRuns so
+			// downstream routing still sees remaining review capacity,
+			// and rewind step so step-based directory numbering stays
+			// aligned with CompletedPhases indices.
+			status.PhaseRuns[phaseCfg.Name]--
+			step--
+			continue
 		}
 		handoff := buildHandoff(detail, phaseCfg, result, artifactPaths)
 		if err := os.WriteFile(activeLayout.HandoffPath, []byte(handoff), 0o644); err != nil {
@@ -1398,11 +1411,12 @@ func phaseResultContractFor(phaseCfg config.PhaseConfig, hasDoneWhen bool) phase
 	}
 }
 
-func validatePhaseResult(phaseCfg config.PhaseConfig, detail request.Detail, result *FinalResult, latestReview *priorReviewContext) []string {
+func validatePhaseResult(phaseCfg config.PhaseConfig, detail request.Detail, result *FinalResult, latestReview *priorReviewContext) ([]string, bool) {
 	if result.TaskState != "done" {
-		return nil
+		return nil, false
 	}
 	var warnings []string
+	shouldRetry := false
 	downgradeToPartial := func(msg string) {
 		warnings = append(warnings, msg)
 		if strings.TrimSpace(result.Verdict) == "clean" {
@@ -1432,7 +1446,8 @@ func validatePhaseResult(phaseCfg config.PhaseConfig, detail request.Detail, res
 	}
 	if isReviewPhaseName(phaseCfg.Name) && strings.TrimSpace(result.Verdict) == "issues_found" {
 		if len(result.Issues) == 0 {
-			warnings = append(warnings, fmt.Sprintf("phase %s returned issues_found but no structured issues", phaseCfg.Name))
+			warnings = append(warnings, fmt.Sprintf("phase %s returned issues_found but no structured issues; recommending retry", phaseCfg.Name))
+			shouldRetry = true
 		} else {
 			seen := map[string]struct{}{}
 			for _, issue := range result.Issues {
@@ -1457,7 +1472,7 @@ func validatePhaseResult(phaseCfg config.PhaseConfig, detail request.Detail, res
 			}
 		}
 	}
-	return warnings
+	return warnings, shouldRetry
 }
 
 // normalizeCriterionText strips inline Markdown decoration (backticks, bold,

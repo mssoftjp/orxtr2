@@ -1460,7 +1460,7 @@ func TestValidatePhaseResultDowngradesCleanWithoutEvidence(t *testing.T) {
 			Met:       true,
 		}},
 	}
-	warnings := validatePhaseResult(config.PhaseConfig{Name: "review"}, request.Detail{
+	warnings, _ := validatePhaseResult(config.PhaseConfig{Name: "review"}, request.Detail{
 		DoneWhen: []string{"tests pass"},
 	}, &result, nil)
 	if len(warnings) == 0 {
@@ -1490,7 +1490,7 @@ func TestValidatePhaseResultDowngradesCleanOnCriterionMismatch(t *testing.T) {
 			Evidence:  "looked okay",
 		}},
 	}
-	warnings := validatePhaseResult(config.PhaseConfig{Name: "review"}, request.Detail{
+	warnings, _ := validatePhaseResult(config.PhaseConfig{Name: "review"}, request.Detail{
 		DoneWhen: []string{"tests pass"},
 	}, &result, nil)
 	if result.Verdict != "partial" {
@@ -1517,7 +1517,7 @@ func TestValidatePhaseResultToleratesBacktickDifferences(t *testing.T) {
 			Evidence:  "confirmed by test output",
 		}},
 	}
-	warnings := validatePhaseResult(config.PhaseConfig{Name: "check"}, request.Detail{
+	warnings, _ := validatePhaseResult(config.PhaseConfig{Name: "check"}, request.Detail{
 		DoneWhen: []string{"`focuspulse --top N` prints only the N longest sessions."},
 	}, &result, nil)
 	if result.Verdict != "clean" {
@@ -1556,11 +1556,14 @@ func TestValidatePhaseResultWarnsIssuesFoundWithoutStructuredIssues(t *testing.T
 			Evidence:  "missing regression test",
 		}},
 	}
-	warnings := validatePhaseResult(config.PhaseConfig{Name: "review"}, request.Detail{
+	warnings, retry := validatePhaseResult(config.PhaseConfig{Name: "review"}, request.Detail{
 		DoneWhen: []string{"tests pass"},
 	}, &result, nil)
 	if len(warnings) == 0 {
 		t.Fatal("expected warnings")
+	}
+	if !retry {
+		t.Fatal("expected retry=true for issues_found with no structured issues")
 	}
 	found := false
 	for _, w := range warnings {
@@ -1582,7 +1585,7 @@ func TestValidatePhaseResultWarnsFixWithoutAddressingAllReviewIssues(t *testing.
 			Description: "handled it",
 		}},
 	}
-	warnings := validatePhaseResult(config.PhaseConfig{Name: "fix"}, request.Detail{}, &result, &priorReviewContext{
+	warnings, _ := validatePhaseResult(config.PhaseConfig{Name: "fix"}, request.Detail{}, &result, &priorReviewContext{
 		PhaseName: "review",
 		Result: FinalResult{
 			Issues: []ReviewIssue{
@@ -1615,11 +1618,14 @@ func TestValidatePhaseResultAcceptsStructuredCleanReview(t *testing.T) {
 			Evidence:  "go test ./... passed",
 		}},
 	}
-	warnings := validatePhaseResult(config.PhaseConfig{Name: "review"}, request.Detail{
+	warnings, retry := validatePhaseResult(config.PhaseConfig{Name: "review"}, request.Detail{
 		DoneWhen: []string{"tests pass"},
 	}, &result, nil)
 	if len(warnings) != 0 {
 		t.Fatalf("unexpected warnings: %v", warnings)
+	}
+	if retry {
+		t.Fatal("unexpected retry for clean review")
 	}
 	if result.Verdict != "clean" {
 		t.Fatalf("verdict = %q, want clean", result.Verdict)
@@ -1960,5 +1966,87 @@ func (r *reReviewBroker) Run(_ context.Context, call model.Call) (json.RawMessag
 		return json.RawMessage(`{"task_state":"done","verdict":"","summary_md":"fix done","next_action":"review","questions":[],"warnings":[],"addressed_issues":[{"id":"R1","resolution":"fixed","description":"created fixed.txt"}],"artifacts":{"fix.md":"# fix\n"}}`), nil
 	default:
 		return nil, errors.New("unexpected phase prompt")
+	}
+}
+
+// semanticRetryBroker returns issues_found with empty issues on the first
+// review call, triggering the semantic retry. The second call returns a
+// proper issues_found response with structured issues.
+type semanticRetryBroker struct {
+	reviewCalls int
+}
+
+func (s *semanticRetryBroker) Check(context.Context, string) error { return nil }
+
+func (s *semanticRetryBroker) Run(_ context.Context, call model.Call) (json.RawMessage, error) {
+	if strings.Contains(call.SchemaJSON, `"done_when"`) {
+		return json.RawMessage(`{"goal":"goal","tasks":["task"],"done_when":["fixed.txt exists"],"notes":[]}`), nil
+	}
+	if strings.Contains(call.SchemaJSON, `"decision"`) {
+		return nil, errors.New("router should not be needed")
+	}
+	switch {
+	case strings.Contains(call.Prompt, "Current phase: plan"):
+		return json.RawMessage(`{"task_state":"done","verdict":"","summary_md":"plan done","next_action":"implement","questions":[],"warnings":[],"artifacts":{"plan.md":"# plan\n"}}`), nil
+	case strings.Contains(call.Prompt, "Current phase: implement"):
+		return json.RawMessage(`{"task_state":"done","verdict":"","summary_md":"implement done","next_action":"check","questions":[],"warnings":[],"artifacts":{"implement.md":"# implement\n"}}`), nil
+	case strings.Contains(call.Prompt, "Current phase: check"):
+		return json.RawMessage(`{"task_state":"done","verdict":"clean","summary_md":"check done","next_action":"inspect","questions":[],"warnings":[],"verified_criteria":[{"criterion":"fixed.txt exists","met":true,"evidence":"ok"}],"artifacts":{"check.md":"# check\n"}}`), nil
+	case strings.Contains(call.Prompt, "Current phase: inspect"):
+		return json.RawMessage(`{"task_state":"done","verdict":"partial","summary_md":"inspect done","next_action":"review","questions":[],"warnings":[],"verified_criteria":[{"criterion":"fixed.txt exists","met":false,"evidence":"deferred to review"}],"issues":[],"addressed_issues":[],"artifacts":{"inspect.md":"# inspect\n"}}`), nil
+	case strings.Contains(call.Prompt, "Current phase: review"):
+		s.reviewCalls++
+		if s.reviewCalls == 1 {
+			// First call: issues_found but empty issues array → triggers semantic retry
+			return json.RawMessage(`{"task_state":"done","verdict":"issues_found","summary_md":"found issues","next_action":"fix","questions":[],"warnings":[],"verified_criteria":[{"criterion":"fixed.txt exists","met":false,"evidence":"not checked"}],"issues":[],"artifacts":{"review.md":"# review attempt 1\n"}}`), nil
+		}
+		if s.reviewCalls == 2 {
+			// Second call (retry): proper response with structured issues
+			return json.RawMessage(`{"task_state":"done","verdict":"issues_found","summary_md":"found issues","next_action":"fix","questions":[],"warnings":[],"verified_criteria":[{"criterion":"fixed.txt exists","met":false,"evidence":"missing"}],"issues":[{"id":"R1","severity":"must_fix","file":"main.go","line":1,"excerpt":"func main() {}","description":"create fixed.txt"}],"artifacts":{"review.md":"# review attempt 2\n"}}`), nil
+		}
+		// Third call (post-fix re-review): clean
+		return json.RawMessage(`{"task_state":"done","verdict":"clean","summary_md":"review clean","next_action":"acceptance","questions":[],"warnings":[],"verified_criteria":[{"criterion":"fixed.txt exists","met":true,"evidence":"fixed.txt now exists"}],"issues":[],"artifacts":{"review.md":"# review clean\n"}}`), nil
+	case strings.Contains(call.Prompt, "Current phase: fix"):
+		if err := os.WriteFile(filepath.Join(call.WorkspaceRoot, "fixed.txt"), []byte("ok\n"), 0o644); err != nil {
+			return nil, err
+		}
+		return json.RawMessage(`{"task_state":"done","verdict":"","summary_md":"fix done","next_action":"review","questions":[],"warnings":[],"addressed_issues":[{"id":"R1","resolution":"fixed","description":"created fixed.txt"}],"artifacts":{"fix.md":"# fix\n"}}`), nil
+	default:
+		return nil, errors.New("unexpected phase prompt")
+	}
+}
+
+func TestRuntimeRunRetriesReviewOnEmptyIssues(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "go.mod"), "module example.com/test\n\ngo 1.26.0\n")
+	writeFile(t, filepath.Join(root, "main.go"), "package main\nfunc main() {}\n")
+	cfg := config.Default(root)
+	cfg.Acceptance.Commands = []string{"test -f fixed.txt"}
+	broker := &semanticRetryBroker{}
+	rt := Runtime{Broker: broker}
+	result, err := rt.Run(context.Background(), RunOptions{
+		Request:       "## Goal\nImplement\n\n## Tasks\n- create fixed.txt\n\n## Done When\n- fixed.txt exists\n",
+		RequestSource: "inline",
+		Config:        cfg,
+		Workspace:     workspace.Info{Root: root, InvocationCWD: root},
+		Layout:        layout.New(root),
+		ProviderHint:  "codex",
+		WorktreeMode:  "off",
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if result.TaskState != "done" {
+		t.Fatalf("task state = %q", result.TaskState)
+	}
+	if broker.reviewCalls != 3 {
+		t.Fatalf("review calls = %d, want 3 (1:empty issues→retry, 2:issues_found→fix, 3:post-fix clean)", broker.reviewCalls)
+	}
+	statusBody, err := os.ReadFile(filepath.Join(root, ".orxtr2", "current", "status.json"))
+	if err != nil {
+		t.Fatalf("ReadFile(status): %v", err)
+	}
+	if !strings.Contains(string(statusBody), "semantic validation failed") {
+		t.Fatalf("status missing semantic retry warning:\n%s", string(statusBody))
 	}
 }
