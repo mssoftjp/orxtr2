@@ -10,6 +10,7 @@ import (
 
 	"github.com/mssoftjp/orxtr2/internal/config"
 	"github.com/mssoftjp/orxtr2/internal/model"
+	"github.com/mssoftjp/orxtr2/internal/runctx"
 	"github.com/mssoftjp/orxtr2/internal/workspace"
 )
 
@@ -48,6 +49,7 @@ type Detail struct {
 	Workspace         WorkspaceRef       `json:"workspace"`
 	ProviderHint      string             `json:"provider_hint"`
 	PhaseCatalogNames []string           `json:"phase_catalog_names"`
+	PriorRunContext   *runctx.Context    `json:"prior_run_context,omitempty"`
 }
 
 type Compiler interface {

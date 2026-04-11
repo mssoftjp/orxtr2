@@ -17,6 +17,7 @@ import (
 	"github.com/mssoftjp/orxtr2/internal/model"
 	"github.com/mssoftjp/orxtr2/internal/provider"
 	"github.com/mssoftjp/orxtr2/internal/request"
+	"github.com/mssoftjp/orxtr2/internal/runctx"
 	"github.com/mssoftjp/orxtr2/internal/workspace"
 )
 
@@ -1153,6 +1154,188 @@ func TestBuildPhasePromptIncludesEnvironmentContext(t *testing.T) {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("prompt missing %q:\n%s", want, prompt)
 		}
+	}
+}
+
+func TestBuildPhasePromptWithPriorRunContext(t *testing.T) {
+	prompt := buildPhasePrompt(request.Detail{
+		RawRequest: "ship it",
+		PriorRunContext: &runctx.Context{
+			Request: runctx.RequestSummary{
+				Goal: "Prior goal",
+			},
+			Outcome: runctx.Outcome{
+				TaskState:  "blocked",
+				SummaryMD:  "verification incomplete",
+				Verdict:    "partial",
+				NextAction: "finish verification",
+			},
+			Carryover: runctx.Carryover{
+				LatestPhase:  "review",
+				ChangedFiles: []string{"main.go", "go.mod"},
+				OutstandingIssues: []runctx.OutstandingIssue{{
+					ID:          "R1",
+					Severity:    "must_fix",
+					Description: "handle the failing branch",
+				}},
+				VerifiedCriteria: []runctx.VerifiedCriterion{{
+					Criterion: "tests pass",
+					Met:       true,
+				}, {
+					Criterion: "docs updated",
+					Met:       false,
+				}},
+			},
+		},
+	}, config.PhaseConfig{
+		Name:         "implement",
+		Purpose:      "Implement the change",
+		Instructions: "Implement the work",
+		OutputFile:   "implement.md",
+	}, Status{}, layout.New("/repo"), "", nil, nil)
+	for _, want := range []string{
+		"## Prior run context",
+		"Prior goal: Prior goal",
+		"Prior outcome: verification incomplete (task_state=blocked)",
+		"Prior verdict: partial",
+		"Latest phase completed: review",
+		"Changed files from prior run:",
+		"- main.go",
+		"Outstanding issues from prior run:",
+		"- R1 [must_fix]: handle the failing branch",
+		"Verified criteria from prior run:",
+		"- tests pass (met)",
+		"- docs updated (not met)",
+		"Recommended next action: finish verification",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("prompt missing %q:\n%s", want, prompt)
+		}
+	}
+}
+
+func TestBuildPhasePromptWithoutPriorRunContext(t *testing.T) {
+	prompt := buildPhasePrompt(request.Detail{
+		RawRequest: "ship it",
+	}, config.PhaseConfig{
+		Name:         "implement",
+		Purpose:      "Implement the change",
+		Instructions: "Implement the work",
+		OutputFile:   "implement.md",
+	}, Status{}, layout.New("/repo"), "", nil, nil)
+	for _, unwanted := range []string{
+		"## Prior run context",
+		"Prior goal:",
+		"Outstanding issues from prior run:",
+		"Recommended next action:",
+	} {
+		if strings.Contains(prompt, unwanted) {
+			t.Fatalf("prompt unexpectedly contains %q:\n%s", unwanted, prompt)
+		}
+	}
+}
+
+func TestRunIDFromDir(t *testing.T) {
+	tests := []struct {
+		dir  string
+		want string
+	}{
+		{"/repo/.orxtr2/runs/run-20260411T010203-abcd", "20260411T010203-abcd"},
+		{"/repo/.orxtr2/runs/run-abc", "abc"},
+		{"/repo/.orxtr2/current", "current"},
+		{"run-x", "x"},
+	}
+	for _, tc := range tests {
+		if got := runIDFromDir(tc.dir); got != tc.want {
+			t.Errorf("runIDFromDir(%q) = %q, want %q", tc.dir, got, tc.want)
+		}
+	}
+}
+
+func TestRequestConstraints(t *testing.T) {
+	detail := request.Detail{
+		Constraints: request.ConstraintSet{
+			Required:  []string{"must be safe", ""},
+			Forbidden: []string{"no hacks", ""},
+		},
+	}
+	got := requestConstraints(detail)
+	want := []string{"must be safe", "forbidden: no hacks"}
+	if len(got) != len(want) {
+		t.Fatalf("requestConstraints = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("requestConstraints[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+}
+
+func TestExportRunContextWarnsOnFailure(t *testing.T) {
+	root := initGitRepo(t)
+	cfg := config.Default(root)
+	rt := Runtime{Broker: &fakeBroker{}}
+	result, err := rt.Run(context.Background(), RunOptions{
+		Request:           "## Goal\nDo something\n\n## Tasks\n- code\n\n## Done When\n- tests pass\n",
+		RequestSource:     "inline",
+		Config:            cfg,
+		Workspace:         workspace.Info{Root: root, InvocationCWD: root, IsGitRepo: true},
+		Layout:            layout.New(root),
+		ProviderHint:      "codex",
+		WorktreeMode:      "off",
+		OutputContextPath: filepath.Join(root, "nonexistent", "\x00", "ctx.json"),
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	found := false
+	for _, w := range result.Warnings {
+		if strings.Contains(w, "failed to write output context") {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected output context warning, got warnings: %v", result.Warnings)
+	}
+}
+
+func TestExportRunContextProducesValidFile(t *testing.T) {
+	root := initGitRepo(t)
+	cfg := config.Default(root)
+	outputPath := filepath.Join(t.TempDir(), "ctx.json")
+	rt := Runtime{Broker: &fakeBroker{}}
+	_, err := rt.Run(context.Background(), RunOptions{
+		Request:           "## Goal\nRefactor handlers\n\n## Tasks\n- extract helpers\n\n## Done When\n- tests pass\n",
+		RequestSource:     "inline",
+		Config:            cfg,
+		Workspace:         workspace.Info{Root: root, InvocationCWD: root, IsGitRepo: true},
+		Layout:            layout.New(root),
+		ProviderHint:      "codex",
+		WorktreeMode:      "off",
+		OutputContextPath: outputPath,
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	exported, err := runctx.Load(outputPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if exported.Version != 1 {
+		t.Errorf("version = %d, want 1", exported.Version)
+	}
+	if exported.Kind != "orxtr2/run-context" {
+		t.Errorf("kind = %q", exported.Kind)
+	}
+	if exported.SourceRun.RunID == "" {
+		t.Error("source_run.run_id is empty")
+	}
+	if exported.Outcome.TaskState == "" {
+		t.Error("outcome.task_state is empty")
+	}
+	if exported.Request.Goal == "" {
+		t.Error("request.goal is empty")
 	}
 }
 

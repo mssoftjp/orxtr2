@@ -701,6 +701,18 @@ func TestPrintHelpersAndExitCode(t *testing.T) {
 	}
 }
 
+func TestRunInputContextWithMissingFile(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	a := App{Broker: brokerStub{}}
+	code := a.Run(context.Background(), []string{"run", "--input-context", "/nonexistent/ctx.json", "do stuff"}, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1", code)
+	}
+	if !strings.Contains(stderr.String(), "input context error") {
+		t.Fatalf("stderr = %q, want input context error", stderr.String())
+	}
+}
+
 func TestAppRunDispatchesUsageAndUnknownCommand(t *testing.T) {
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer

@@ -21,6 +21,7 @@ import (
 	"github.com/mssoftjp/orxtr2/internal/provider"
 	"github.com/mssoftjp/orxtr2/internal/request"
 	"github.com/mssoftjp/orxtr2/internal/router"
+	"github.com/mssoftjp/orxtr2/internal/runctx"
 	"github.com/mssoftjp/orxtr2/internal/workspace"
 	"github.com/mssoftjp/orxtr2/internal/worktree"
 )
@@ -95,13 +96,15 @@ type Runtime struct {
 }
 
 type RunOptions struct {
-	Request       string
-	RequestSource string
-	Config        config.Config
-	Workspace     workspace.Info
-	Layout        layout.Layout
-	ProviderHint  string
-	WorktreeMode  string
+	Request           string
+	RequestSource     string
+	Config            config.Config
+	Workspace         workspace.Info
+	Layout            layout.Layout
+	ProviderHint      string
+	WorktreeMode      string
+	InputContext      *runctx.Context
+	OutputContextPath string
 }
 
 type phaseExecution struct {
@@ -174,6 +177,8 @@ func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) 
 	if err != nil {
 		return FinalResult{}, err
 	}
+	startingHead := wt.Head
+	startingBranch := wt.Branch
 	if err := runLayout.EnsureRunDirs(); err != nil {
 		return FinalResult{}, err
 	}
@@ -197,6 +202,9 @@ func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) 
 	detail, _, err := request.Build(ctx, opts.Request, opts.RequestSource, executionWorkspace, resolvedPhases, nil, opts.ProviderHint, compiler)
 	if err != nil {
 		return FinalResult{}, err
+	}
+	if opts.InputContext != nil {
+		detail.PriorRunContext = opts.InputContext
 	}
 	if err := runLayout.WriteJSON(runLayout.DetailPath, detail); err != nil {
 		return FinalResult{}, err
@@ -389,6 +397,9 @@ func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) 
 			if final.TaskState == "done" && phaseCfg.Name == "acceptance" && result.TaskState == "done" {
 				final.Questions = nil
 			}
+			if err := r.exportRunContext(ctx, opts, activeLayout, status, detail, executionRoot, startingBranch, startingHead, final); err != nil {
+				final.Warnings = append(final.Warnings, "failed to write output context: "+err.Error())
+			}
 			return final, nil
 		}
 		nextPhase = decision.NextPhase
@@ -406,7 +417,11 @@ func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) 
 	if err := activeLayout.WriteJSON(activeLayout.StatusPath, status); err != nil {
 		return FinalResult{}, err
 	}
-	return FinalResult{TaskState: "blocked", SummaryMD: status.Summary, NextAction: "none", Warnings: status.Warnings}, nil
+	final = FinalResult{TaskState: "blocked", SummaryMD: status.Summary, NextAction: "none", Warnings: status.Warnings}
+	if err := r.exportRunContext(ctx, opts, activeLayout, status, detail, executionRoot, startingBranch, startingHead, final); err != nil {
+		final.Warnings = append(final.Warnings, "failed to write output context: "+err.Error())
+	}
+	return final, nil
 }
 
 func (r Runtime) runPhase(ctx context.Context, phaseCfg config.PhaseConfig, executionRoot, phaseDir, prompt, schemaJSON string, hasDoneWhen bool, cfg config.Config) (FinalResult, []string, []string, error) {
@@ -637,6 +652,46 @@ func buildPhasePrompt(detail request.Detail, phaseCfg config.PhaseConfig, status
 		sections = append(sections, "", "## Environment context")
 		for _, line := range environmentContext {
 			sections = append(sections, "- "+line)
+		}
+	}
+	if detail.PriorRunContext != nil {
+		sections = append(sections, "", "## Prior run context")
+		sections = append(sections, "Prior goal: "+firstNonEmpty(strings.TrimSpace(detail.PriorRunContext.Request.Goal), "none"))
+		if summary := strings.TrimSpace(detail.PriorRunContext.Outcome.SummaryMD); summary != "" {
+			sections = append(sections, fmt.Sprintf("Prior outcome: %s (task_state=%s)", summary, detail.PriorRunContext.Outcome.TaskState))
+		} else {
+			sections = append(sections, "Prior outcome: "+firstNonEmpty(strings.TrimSpace(detail.PriorRunContext.Outcome.TaskState), "none"))
+		}
+		if verdict := strings.TrimSpace(detail.PriorRunContext.Outcome.Verdict); verdict != "" {
+			sections = append(sections, "Prior verdict: "+verdict)
+		}
+		if latestPhase := strings.TrimSpace(detail.PriorRunContext.Carryover.LatestPhase); latestPhase != "" {
+			sections = append(sections, "Latest phase completed: "+latestPhase)
+		}
+		if len(detail.PriorRunContext.Carryover.ChangedFiles) > 0 {
+			sections = append(sections, "Changed files from prior run:")
+			for _, file := range detail.PriorRunContext.Carryover.ChangedFiles {
+				sections = append(sections, "- "+file)
+			}
+		}
+		if len(detail.PriorRunContext.Carryover.OutstandingIssues) > 0 {
+			sections = append(sections, "Outstanding issues from prior run:")
+			for _, issue := range detail.PriorRunContext.Carryover.OutstandingIssues {
+				sections = append(sections, fmt.Sprintf("- %s [%s]: %s", issue.ID, firstNonEmpty(strings.TrimSpace(issue.Severity), "unspecified"), issue.Description))
+			}
+		}
+		if len(detail.PriorRunContext.Carryover.VerifiedCriteria) > 0 {
+			sections = append(sections, "Verified criteria from prior run:")
+			for _, criterion := range detail.PriorRunContext.Carryover.VerifiedCriteria {
+				statusLabel := "not met"
+				if criterion.Met {
+					statusLabel = "met"
+				}
+				sections = append(sections, fmt.Sprintf("- %s (%s)", criterion.Criterion, statusLabel))
+			}
+		}
+		if nextAction := strings.TrimSpace(detail.PriorRunContext.Outcome.NextAction); nextAction != "" && nextAction != "none" {
+			sections = append(sections, "Recommended next action: "+nextAction)
 		}
 	}
 	sections = append(sections, "", "## Goal", firstNonEmpty(detail.Goal, detail.RawRequest))
@@ -1106,6 +1161,219 @@ func dedupe(items []string) []string {
 		}
 		seen[item] = struct{}{}
 		out = append(out, item)
+	}
+	return out
+}
+
+func (r Runtime) exportRunContext(ctx context.Context, opts RunOptions, paths layout.Layout, status Status, detail request.Detail, executionRoot, branch, head string, result FinalResult) error {
+	if strings.TrimSpace(opts.OutputContextPath) == "" {
+		return nil
+	}
+	runContext, err := r.buildRunContext(ctx, paths, status, detail, opts.Workspace.Root, executionRoot, branch, head, result)
+	if err != nil {
+		return err
+	}
+	return runctx.Save(opts.OutputContextPath, runContext)
+}
+
+func (r Runtime) buildRunContext(ctx context.Context, paths layout.Layout, status Status, detail request.Detail, workspaceRoot, executionRoot, branch, head string, result FinalResult) (runctx.Context, error) {
+	latestResult, err := loadLatestPhaseResult(status)
+	if err != nil {
+		return runctx.Context{}, err
+	}
+	inputs, err := loadInputsRecord(paths.InputsPath)
+	if err != nil {
+		return runctx.Context{}, err
+	}
+	handoffMD, err := readOptionalFile(paths.HandoffPath)
+	if err != nil {
+		return runctx.Context{}, err
+	}
+	return runctx.Context{
+		Version: 1,
+		Kind:    "orxtr2/run-context",
+		SourceRun: runctx.SourceRun{
+			RunID:         runIDFromDir(paths.CurrentRoot),
+			RunDir:        paths.CurrentRoot,
+			WorkspaceRoot: workspaceRoot,
+			ExecutionRoot: executionRoot,
+			Branch:        branch,
+			Head:          head,
+		},
+		Request: runctx.RequestSummary{
+			Goal:        detail.Goal,
+			Tasks:       append([]string(nil), detail.Tasks...),
+			DoneWhen:    append([]string(nil), detail.DoneWhen...),
+			Constraints: requestConstraints(detail),
+		},
+		Outcome: runctx.Outcome{
+			TaskState:  result.TaskState,
+			Verdict:    result.Verdict,
+			SummaryMD:  result.SummaryMD,
+			NextAction: result.NextAction,
+			Questions:  append([]string(nil), result.Questions...),
+			Warnings:   append([]string(nil), result.Warnings...),
+		},
+		Carryover: runctx.Carryover{
+			HandoffMD:         strings.TrimSpace(handoffMD),
+			LatestPhase:       lastCompletedPhase(status),
+			ChangedFiles:      gitChangedFiles(ctx, executionRoot),
+			GitDiffStat:       gitDiffStat(ctx, executionRoot),
+			ArtifactRefs:      inputs.Artifacts,
+			OutstandingIssues: outstandingIssuesForContext(latestResult.Issues),
+			AddressedIssues:   addressedIssuesForContext(latestResult.AddressedIssues),
+			VerifiedCriteria:  verifiedCriteriaForContext(latestResult.VerifiedCriteria),
+		},
+	}, nil
+}
+
+func requestConstraints(detail request.Detail) []string {
+	constraints := make([]string, 0, len(detail.Constraints.Required)+len(detail.Constraints.Forbidden))
+	for _, item := range detail.Constraints.Required {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		constraints = append(constraints, item)
+	}
+	for _, item := range detail.Constraints.Forbidden {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		constraints = append(constraints, "forbidden: "+item)
+	}
+	return constraints
+}
+
+func runIDFromDir(runDir string) string {
+	name := filepath.Base(filepath.Clean(runDir))
+	if strings.HasPrefix(name, "run-") {
+		return strings.TrimPrefix(name, "run-")
+	}
+	return name
+}
+
+func gitChangedFiles(ctx context.Context, executionRoot string) []string {
+	commands := [][]string{
+		{"diff", "--name-only", "--no-ext-diff", "--minimal"},
+		{"diff", "--name-only", "--cached", "--no-ext-diff", "--minimal"},
+		{"ls-files", "--others", "--exclude-standard"},
+	}
+	seen := map[string]struct{}{}
+	var files []string
+	for _, args := range commands {
+		out := gitCommandOutput(ctx, executionRoot, args...)
+		if out == "" {
+			continue
+		}
+		for _, line := range strings.Split(out, "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" {
+				continue
+			}
+			if _, ok := seen[line]; ok {
+				continue
+			}
+			seen[line] = struct{}{}
+			files = append(files, line)
+		}
+	}
+	sort.Strings(files)
+	return files
+}
+
+func loadLatestPhaseResult(status Status) (FinalResult, error) {
+	if strings.TrimSpace(status.LastResultPath) == "" {
+		return FinalResult{}, nil
+	}
+	data, err := os.ReadFile(status.LastResultPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return FinalResult{}, nil
+		}
+		return FinalResult{}, err
+	}
+	var result FinalResult
+	if err := json.Unmarshal(data, &result); err != nil {
+		return FinalResult{}, err
+	}
+	return result, nil
+}
+
+func loadInputsRecord(path string) (InputsRecord, error) {
+	if strings.TrimSpace(path) == "" {
+		return InputsRecord{}, nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return InputsRecord{}, nil
+		}
+		return InputsRecord{}, err
+	}
+	var record InputsRecord
+	if err := json.Unmarshal(data, &record); err != nil {
+		return InputsRecord{}, err
+	}
+	return record, nil
+}
+
+func readOptionalFile(path string) (string, error) {
+	if strings.TrimSpace(path) == "" {
+		return "", nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", nil
+		}
+		return "", err
+	}
+	return string(data), nil
+}
+
+func outstandingIssuesForContext(issues []ReviewIssue) []runctx.OutstandingIssue {
+	if len(issues) == 0 {
+		return nil
+	}
+	out := make([]runctx.OutstandingIssue, 0, len(issues))
+	for _, issue := range issues {
+		out = append(out, runctx.OutstandingIssue{
+			ID:          issue.ID,
+			Severity:    issue.Severity,
+			Description: issue.Description,
+		})
+	}
+	return out
+}
+
+func addressedIssuesForContext(issues []IssueResolution) []runctx.AddressedIssue {
+	if len(issues) == 0 {
+		return nil
+	}
+	out := make([]runctx.AddressedIssue, 0, len(issues))
+	for _, issue := range issues {
+		out = append(out, runctx.AddressedIssue{
+			ID:          issue.ID,
+			Resolution:  issue.Resolution,
+			Description: issue.Description,
+		})
+	}
+	return out
+}
+
+func verifiedCriteriaForContext(items []CriterionCheck) []runctx.VerifiedCriterion {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]runctx.VerifiedCriterion, 0, len(items))
+	for _, item := range items {
+		out = append(out, runctx.VerifiedCriterion{
+			Criterion: item.Criterion,
+			Met:       item.Met,
+			Evidence:  item.Evidence,
+		})
 	}
 	return out
 }

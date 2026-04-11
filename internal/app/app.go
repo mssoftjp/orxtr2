@@ -18,6 +18,7 @@ import (
 	"github.com/mssoftjp/orxtr2/internal/phase"
 	"github.com/mssoftjp/orxtr2/internal/provider"
 	"github.com/mssoftjp/orxtr2/internal/router"
+	"github.com/mssoftjp/orxtr2/internal/runctx"
 	"github.com/mssoftjp/orxtr2/internal/workspace"
 )
 
@@ -162,6 +163,8 @@ func (a App) runRun(ctx context.Context, args []string, stdout, stderr io.Writer
 	requestFile := fs.String("f", "", "read request from file")
 	providerOverride := fs.String("provider", "", "override default provider")
 	worktreeMode := fs.String("worktree", "auto", "auto, best_effort, or off")
+	inputContextPath := fs.String("input-context", "", "load prior run context from file")
+	outputContextPath := fs.String("output-context", "", "write run context to file")
 	if err := fs.Parse(args); err != nil {
 		return 1
 	}
@@ -184,15 +187,26 @@ func (a App) runRun(ctx context.Context, args []string, stdout, stderr io.Writer
 	if *providerOverride != "" {
 		cfg = overrideProviderConfig(cfg, ws.Root, *providerOverride)
 	}
+	var inputContext *runctx.Context
+	if strings.TrimSpace(*inputContextPath) != "" {
+		loaded, err := runctx.Load(*inputContextPath)
+		if err != nil {
+			writef(stderr, "input context error: %s\n", err)
+			return 1
+		}
+		inputContext = &loaded
+	}
 	rt := phase.Runtime{Broker: a.Broker}
 	result, err := rt.Run(ctx, phase.RunOptions{
-		Request:       requestText,
-		RequestSource: source,
-		Config:        cfg,
-		Workspace:     ws,
-		Layout:        layout.New(ws.Root),
-		ProviderHint:  cfg.DefaultProvider,
-		WorktreeMode:  *worktreeMode,
+		Request:           requestText,
+		RequestSource:     source,
+		Config:            cfg,
+		Workspace:         ws,
+		Layout:            layout.New(ws.Root),
+		ProviderHint:      cfg.DefaultProvider,
+		WorktreeMode:      *worktreeMode,
+		InputContext:      inputContext,
+		OutputContextPath: *outputContextPath,
 	})
 	if err != nil {
 		writef(stderr, "run failed: %s\n", err)
