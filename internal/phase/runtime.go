@@ -1275,6 +1275,9 @@ func gitChangedFiles(ctx context.Context, executionRoot string) []string {
 			if _, ok := seen[line]; ok {
 				continue
 			}
+			if strings.HasPrefix(line, ".orxtr2/") || strings.HasPrefix(line, ".orxtr2\\") {
+				continue
+			}
 			seen[line] = struct{}{}
 			files = append(files, line)
 		}
