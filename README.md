@@ -191,6 +191,9 @@ Request normalization accepts either structured Markdown sections or plain-text 
 - `Constraints:`
 - `Forbidden actions:`
 - `Allowed assumptions:`
+- Japanese labels such as `目的:`, `やること:`, `終わり:`, `禁止:`, `前提:`, and `メモ:`
+
+When the request is too fuzzy for the local parser, `orxtr2` asks the compiler model to normalize it. If that compiler pass is unavailable, the run still continues with the raw request as the goal, a conservative default task, and a note in `detail.json` explaining the fallback.
 
 Stable JSON surfaces:
 

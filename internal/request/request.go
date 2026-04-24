@@ -116,19 +116,20 @@ func Build(ctx context.Context, raw, source string, ws workspace.Info, phases []
 	if needsCompiler(detail) && compiler != nil {
 		result, err := compiler.Compile(ctx, buildCompilerPrompt(raw))
 		if err != nil {
-			return Detail{}, false, err
+			detail.Notes = append(detail.Notes, "compiler unavailable: "+err.Error())
+		} else {
+			usedCompiler = true
+			if strings.TrimSpace(detail.Goal) == "" {
+				detail.Goal = strings.TrimSpace(result.Goal)
+			}
+			if len(detail.Tasks) == 0 {
+				detail.Tasks = trimNonEmpty(result.Tasks)
+			}
+			if len(detail.DoneWhen) == 0 {
+				detail.DoneWhen = trimNonEmpty(result.DoneWhen)
+			}
+			detail.Notes = append(detail.Notes, prefixItems(trimNonEmpty(result.Notes), "compiler: ")...)
 		}
-		usedCompiler = true
-		if strings.TrimSpace(detail.Goal) == "" {
-			detail.Goal = strings.TrimSpace(result.Goal)
-		}
-		if len(detail.Tasks) == 0 {
-			detail.Tasks = trimNonEmpty(result.Tasks)
-		}
-		if len(detail.DoneWhen) == 0 {
-			detail.DoneWhen = trimNonEmpty(result.DoneWhen)
-		}
-		detail.Notes = append(detail.Notes, prefixItems(trimNonEmpty(result.Notes), "compiler: ")...)
 	}
 	if strings.TrimSpace(detail.Goal) == "" {
 		detail.Goal = firstSentence(raw)
@@ -344,8 +345,13 @@ func bulletItem(line string) (string, bool) {
 		return strings.TrimSpace(trimmed[2:]), true
 	case strings.HasPrefix(trimmed, "* "):
 		return strings.TrimSpace(trimmed[2:]), true
+	case strings.HasPrefix(trimmed, "・"):
+		return strings.TrimSpace(strings.TrimPrefix(trimmed, "・")), true
 	case regexp.MustCompile(`^\d+\.\s+`).MatchString(trimmed):
 		parts := regexp.MustCompile(`^\d+\.\s+`).ReplaceAllString(trimmed, "")
+		return strings.TrimSpace(parts), true
+	case regexp.MustCompile(`^\d+\)\s*`).MatchString(trimmed):
+		parts := regexp.MustCompile(`^\d+\)\s*`).ReplaceAllString(trimmed, "")
 		return strings.TrimSpace(parts), true
 	default:
 		return "", false
@@ -396,7 +402,9 @@ func inlineLabel(line string) (string, string, bool) {
 	for _, label := range labelOrder() {
 		prefixes := []string{
 			label + ":",
+			label + "：",
 			label + " -",
+			label + " —",
 		}
 		for _, prefix := range prefixes {
 			if strings.HasPrefix(strings.ToLower(trimmed), prefix) {
@@ -417,25 +425,25 @@ func inlineLabel(line string) (string, string, bool) {
 func canonicalSection(name string) (string, bool) {
 	key := strings.ToLower(normalizeWhitespace(name))
 	switch key {
-	case "goal":
+	case "goal", "目的", "ゴール", "目標":
 		return "goal", true
-	case "mission":
+	case "mission", "ミッション":
 		return "mission", true
-	case "tasks", "task", "work items":
+	case "tasks", "task", "work items", "やること", "タスク", "作業", "作業項目":
 		return "tasks", true
-	case "done when", "done_when", "acceptance", "acceptance criteria", "success criteria":
+	case "done when", "done_when", "acceptance", "acceptance criteria", "success criteria", "完了条件", "完了", "終わり", "成功条件", "受け入れ条件":
 		return "done_when", true
-	case "hard constraints", "constraints", "required constraints":
+	case "hard constraints", "constraints", "required constraints", "制約", "必須制約":
 		return "constraints_required", true
-	case "requirements", "required":
+	case "requirements", "required", "要件", "必須", "必要なこと":
 		return "requirements", true
-	case "forbidden actions", "forbidden", "forbidden constraints":
+	case "forbidden actions", "forbidden", "forbidden constraints", "禁止", "禁止事項", "やらないこと", "避けること":
 		return "constraints_forbidden", true
-	case "allowed assumptions", "assumptions", "allowed":
+	case "allowed assumptions", "assumptions", "allowed", "前提", "仮定", "許容する前提":
 		return "assumptions_allowed", true
-	case "notes", "note":
+	case "notes", "note", "メモ", "ノート", "補足":
 		return "notes", true
-	case "provided artifacts", "artifacts":
+	case "provided artifacts", "artifacts", "提供物", "添付", "成果物":
 		return "provided_artifacts", true
 	default:
 		return "", false
@@ -458,6 +466,37 @@ func labelOrder() []string {
 		"tasks",
 		"goal",
 		"notes",
+		"受け入れ条件",
+		"許容する前提",
+		"必要なこと",
+		"禁止事項",
+		"やらないこと",
+		"避けること",
+		"必須制約",
+		"完了条件",
+		"成功条件",
+		"作業項目",
+		"ミッション",
+		"やること",
+		"提供物",
+		"成果物",
+		"目的",
+		"ゴール",
+		"目標",
+		"タスク",
+		"作業",
+		"終わり",
+		"完了",
+		"制約",
+		"要件",
+		"必須",
+		"禁止",
+		"前提",
+		"仮定",
+		"メモ",
+		"ノート",
+		"補足",
+		"添付",
 	}
 	sort.Slice(labels, func(i, j int) bool { return len(labels[i]) > len(labels[j]) })
 	return labels

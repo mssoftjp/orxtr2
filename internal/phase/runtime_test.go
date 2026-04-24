@@ -497,8 +497,8 @@ func TestRuntimeRunRetainsPriorRunDirectoriesAndUpdatesCurrentSymlink(t *testing
 	}
 }
 
-func TestRuntimeRunPreservesPriorCurrentWhenInitFails(t *testing.T) {
-	root := t.TempDir()
+func TestRuntimeRunPreservesPriorCurrentWhenWorktreePrepareFails(t *testing.T) {
+	root := initGitRepo(t)
 	l := layout.New(root)
 	if err := l.EnsureRunDirs(); err != nil {
 		t.Fatalf("EnsureRunDirs: %v", err)
@@ -506,18 +506,21 @@ func TestRuntimeRunPreservesPriorCurrentWhenInitFails(t *testing.T) {
 	if err := os.WriteFile(l.StatusPath, []byte(`{"summary":"prior"}`), 0o644); err != nil {
 		t.Fatalf("WriteFile(status): %v", err)
 	}
-	rt := Runtime{Broker: &compilerErrorBroker{}}
-	_, err := rt.Run(context.Background(), RunOptions{
+	writeFile(t, filepath.Join(root, "dirty.txt"), "untracked\n")
+	ws, err := workspace.Resolve(context.Background(), root)
+	if err != nil {
+		t.Fatalf("workspace.Resolve: %v", err)
+	}
+
+	rt := Runtime{Broker: &fakeBroker{}}
+	_, err = rt.Run(context.Background(), RunOptions{
 		Request:       "Please fix this repository.",
 		RequestSource: "inline",
 		Config:        config.Default(root),
-		Workspace: workspace.Info{
-			Root:          root,
-			InvocationCWD: root,
-		},
-		Layout:       l,
-		ProviderHint: "codex",
-		WorktreeMode: "off",
+		Workspace:     ws,
+		Layout:        l,
+		ProviderHint:  "codex",
+		WorktreeMode:  "auto",
 	})
 	if err == nil {
 		t.Fatal("expected run error")
@@ -2133,14 +2136,6 @@ func (b *contextAwareBlockingBroker) Run(ctx context.Context, call model.Call) (
 	close(b.phaseStarted)
 	<-ctx.Done()
 	return nil, ctx.Err()
-}
-
-type compilerErrorBroker struct{}
-
-func (c *compilerErrorBroker) Check(context.Context, string) error { return nil }
-
-func (c *compilerErrorBroker) Run(context.Context, model.Call) (json.RawMessage, error) {
-	return nil, errors.New("compiler failed")
 }
 
 type phaseErrorBroker struct{}

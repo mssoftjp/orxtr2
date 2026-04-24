@@ -2,6 +2,7 @@ package request
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/mssoftjp/orxtr2/internal/config"
@@ -19,6 +20,12 @@ func (f *fakeCompiler) Compile(context.Context, string) (CompilerResult, error) 
 		Tasks:    []string{"task"},
 		DoneWhen: []string{"done"},
 	}, nil
+}
+
+type failingCompiler struct{}
+
+func (failingCompiler) Compile(context.Context, string) (CompilerResult, error) {
+	return CompilerResult{}, errors.New("compiler unavailable")
 }
 
 func TestBuildWithoutCompilerWhenSectionsExist(t *testing.T) {
@@ -145,5 +152,55 @@ func TestBuildKeepsMixedBulletsParagraphsAndArtifactBullets(t *testing.T) {
 	}
 	if len(detail.ProvidedArtifacts) != 2 || detail.ProvidedArtifacts[0].Summary != "prior execution plan" {
 		t.Fatalf("provided_artifacts = %#v", detail.ProvidedArtifacts)
+	}
+}
+
+func TestBuildParsesJapaneseLabelsWithoutCompiler(t *testing.T) {
+	raw := "目的：入力を柔らかく受け取れるようにしたい\n\nやること：\n・日本語の曖昧な依頼を正規化する\n・実バイナリで確認する\n\n終わり：\n1) detail.json に goal/tasks/done_when が入る\n2) run が最後まで進む\n\n禁止：大きな仕組みにしすぎない\n\n前提：codex provider を使う\n\nメモ：入口の翻訳を優先する\n"
+	fc := &fakeCompiler{}
+	detail, used, err := Build(context.Background(), raw, "inline", workspace.Info{Root: "/repo"}, config.Default("/repo").Phases, nil, "codex", fc)
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	if used || fc.called {
+		t.Fatal("compiler should not be used")
+	}
+	if detail.Goal != "入力を柔らかく受け取れるようにしたい" {
+		t.Fatalf("goal = %q", detail.Goal)
+	}
+	if len(detail.Tasks) != 2 || detail.Tasks[0] != "日本語の曖昧な依頼を正規化する" || detail.Tasks[1] != "実バイナリで確認する" {
+		t.Fatalf("tasks = %#v", detail.Tasks)
+	}
+	if len(detail.DoneWhen) != 2 || detail.DoneWhen[0] != "detail.json に goal/tasks/done_when が入る" || detail.DoneWhen[1] != "run が最後まで進む" {
+		t.Fatalf("done_when = %#v", detail.DoneWhen)
+	}
+	if len(detail.Constraints.Forbidden) != 1 || detail.Constraints.Forbidden[0] != "大きな仕組みにしすぎない" {
+		t.Fatalf("forbidden = %#v", detail.Constraints.Forbidden)
+	}
+	if len(detail.Assumptions.Allowed) != 1 || detail.Assumptions.Allowed[0] != "codex provider を使う" {
+		t.Fatalf("assumptions = %#v", detail.Assumptions.Allowed)
+	}
+	if len(detail.Notes) != 1 || detail.Notes[0] != "入口の翻訳を優先する" {
+		t.Fatalf("notes = %#v", detail.Notes)
+	}
+}
+
+func TestBuildContinuesWhenCompilerFails(t *testing.T) {
+	raw := "コードベースを見て、リリースできる品質まで整理して"
+	detail, used, err := Build(context.Background(), raw, "inline", workspace.Info{Root: "/repo"}, config.Default("/repo").Phases, nil, "codex", failingCompiler{})
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	if used {
+		t.Fatal("compiler should not be marked used")
+	}
+	if detail.Goal != raw {
+		t.Fatalf("goal = %q", detail.Goal)
+	}
+	if len(detail.Tasks) != 1 || detail.Tasks[0] != "Implement the request in the current workspace." {
+		t.Fatalf("tasks = %#v", detail.Tasks)
+	}
+	if len(detail.Notes) != 1 || detail.Notes[0] != "compiler unavailable: compiler unavailable" {
+		t.Fatalf("notes = %#v", detail.Notes)
 	}
 }
