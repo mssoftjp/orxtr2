@@ -118,6 +118,16 @@ type priorReviewContext struct {
 	Result    FinalResult
 }
 
+type AIHandoff struct {
+	Completed      []string `json:"completed"`
+	Evidence       []string `json:"evidence"`
+	ChangedFiles   []string `json:"changed_files"`
+	OpenItems      []string `json:"open_items"`
+	Risks          []string `json:"risks"`
+	NextPhaseFocus string   `json:"next_phase_focus"`
+	Confidence     string   `json:"confidence"`
+}
+
 type phaseRunError struct {
 	PrimaryErr  error
 	FallbackErr error
@@ -319,7 +329,11 @@ func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) 
 			step--
 			continue
 		}
-		handoff := buildHandoff(detail, phaseCfg, result, artifactPaths)
+		handoffTreeSummary := gitWorkingTreeContext(ctx, executionRoot, true)
+		handoff, handoffErr := r.buildHandoff(ctx, opts.Config.Router, detail, phaseCfg, result, artifactPaths, handoffTreeSummary, executionRoot, shouldCompileAIHandoff(phaseCfg, result))
+		if handoffErr != nil {
+			status.Warnings = append(status.Warnings, fmt.Sprintf("ai handoff fallback after %s: %v", phaseCfg.Name, handoffErr))
+		}
 		if err := os.WriteFile(activeLayout.HandoffPath, []byte(handoff), 0o644); err != nil {
 			return FinalResult{}, r.failRun(activeLayout, &status, "retryable_error", err)
 		}
@@ -715,6 +729,9 @@ func buildPhasePrompt(detail request.Detail, phaseCfg config.PhaseConfig, status
 	}
 	sections = append(sections, "", "## Raw request", detail.RawRequest)
 	if phaseCfg.Name != "plan" {
+		if handoff := readLatestHandoff(paths); handoff != "" {
+			sections = append(sections, "", "## AI handoff from previous phase", handoff)
+		}
 		planContent := readPriorArtifact(paths, status, "plan.md")
 		if planContent != "" {
 			sections = append(sections, "", "## Plan artifact", planContent)
@@ -845,6 +862,143 @@ func buildEnvironmentContext(phaseCfg config.PhaseConfig, status provider.Status
 	return lines
 }
 
+func (r Runtime) buildHandoff(ctx context.Context, modelCfg config.ModelConfig, detail request.Detail, phaseCfg config.PhaseConfig, result FinalResult, artifacts []string, workingTreeSummary string, executionRoot string, compileAI bool) (string, error) {
+	fallback := buildHandoff(detail, phaseCfg, result, artifacts)
+	if r.Broker == nil || !compileAI {
+		return fallback, nil
+	}
+	raw, err := r.Broker.Run(ctx, model.Call{
+		Provider:      modelCfg.Provider,
+		Model:         modelCfg.Model,
+		Effort:        modelCfg.Effort,
+		Mode:          "inspect",
+		Prompt:        buildAIHandoffPrompt(detail, phaseCfg, result, artifacts, workingTreeSummary),
+		WorkspaceRoot: executionRoot,
+		SchemaJSON:    aiHandoffSchema,
+	})
+	if err != nil {
+		return fallback, err
+	}
+	var handoff AIHandoff
+	if err := json.Unmarshal(raw, &handoff); err != nil {
+		return fallback, err
+	}
+	markdown := renderAIHandoff(detail, phaseCfg, result, artifacts, handoff)
+	if strings.TrimSpace(markdown) == "" {
+		return fallback, errors.New("ai handoff returned empty markdown")
+	}
+	return markdown, nil
+}
+
+func shouldCompileAIHandoff(phaseCfg config.PhaseConfig, result FinalResult) bool {
+	return phaseCfg.Name != "acceptance" || result.TaskState != "done"
+}
+
+func buildAIHandoffPrompt(detail request.Detail, phaseCfg config.PhaseConfig, result FinalResult, artifacts []string, workingTreeSummary string) string {
+	var sections []string
+	sections = append(sections,
+		"# orxtr2 handoff compiler",
+		"Translate the completed phase into a concise handoff for the next phase.",
+		"Do not continue the implementation. Do not edit files. Preserve uncertainty instead of inventing certainty.",
+		"Focus on what the next phase needs to know, not on restating the whole transcript.",
+		"",
+		"## Request",
+		"Goal: "+firstNonEmpty(detail.Goal, detail.RawRequest),
+	)
+	if len(detail.Tasks) > 0 {
+		sections = append(sections, "", "Tasks:")
+		for _, task := range detail.Tasks {
+			sections = append(sections, "- "+task)
+		}
+	}
+	if len(detail.DoneWhen) > 0 {
+		sections = append(sections, "", "Done when:")
+		for _, item := range detail.DoneWhen {
+			sections = append(sections, "- "+item)
+		}
+	}
+	sections = append(sections,
+		"",
+		"## Completed phase",
+		"Phase: "+phaseCfg.Name,
+		"Purpose: "+phaseCfg.Purpose,
+		"",
+		"## Structured result",
+		"```json",
+		prettyJSON(result),
+		"```",
+	)
+	if len(artifacts) > 0 {
+		sections = append(sections, "", "## Materialized artifacts")
+		for _, artifact := range artifacts {
+			sections = append(sections, "- "+artifact)
+		}
+	}
+	if strings.TrimSpace(workingTreeSummary) != "" {
+		sections = append(sections, "", "## Working tree evidence", "```text", workingTreeSummary, "```")
+	}
+	sections = append(sections,
+		"",
+		"## Handoff requirements",
+		"- completed: concrete work, checks, or decisions that are done.",
+		"- evidence: file paths, artifacts, test output, or structured-result evidence that supports the completed items.",
+		"- changed_files: repository files that matter to the next phase, if known.",
+		"- open_items: remaining work, unanswered questions, or criteria not yet proven.",
+		"- risks: uncertainty, possible regressions, or weak evidence.",
+		"- next_phase_focus: one concise instruction for the next phase.",
+		"- confidence: high, medium, or low.",
+	)
+	return strings.TrimSpace(strings.Join(sections, "\n")) + "\n"
+}
+
+func renderAIHandoff(detail request.Detail, phaseCfg config.PhaseConfig, result FinalResult, artifacts []string, handoff AIHandoff) string {
+	confidence := strings.ToLower(strings.TrimSpace(handoff.Confidence))
+	switch confidence {
+	case "high", "medium", "low":
+	default:
+		confidence = "medium"
+	}
+	lines := []string{
+		"# handoff",
+		"",
+		"## Goal",
+		firstNonEmpty(detail.Goal, detail.RawRequest),
+		"",
+		"## Latest Phase",
+		fmt.Sprintf("%s: %s", phaseCfg.Name, firstNonEmpty(result.SummaryMD, "no summary")),
+		fmt.Sprintf("- confidence: `%s`", confidence),
+	}
+	if strings.TrimSpace(result.Verdict) != "" {
+		lines = append(lines, fmt.Sprintf("- verdict: `%s`", result.Verdict))
+	}
+	appendHandoffList := func(title string, items []string, empty string) {
+		lines = append(lines, "", "## "+title)
+		items = trimNonEmpty(items)
+		if len(items) == 0 {
+			lines = append(lines, "- "+empty)
+			return
+		}
+		for _, item := range items {
+			lines = append(lines, "- "+item)
+		}
+	}
+	appendHandoffList("Completed", handoff.Completed, "none stated")
+	appendHandoffList("Evidence", handoff.Evidence, "none stated")
+	appendHandoffList("Changed Files", handoff.ChangedFiles, "none stated")
+	appendHandoffList("Open Items", handoff.OpenItems, "none")
+	appendHandoffList("Risks", handoff.Risks, "none stated")
+	lines = append(lines, "", "## Next Phase Focus", firstNonEmpty(strings.TrimSpace(handoff.NextPhaseFocus), result.NextAction, "continue with the next configured phase"))
+	lines = append(lines, "", "## Generated Artifacts")
+	if len(artifacts) == 0 {
+		lines = append(lines, "- none")
+	} else {
+		for _, artifact := range artifacts {
+			lines = append(lines, "- "+artifact)
+		}
+	}
+	return strings.TrimSpace(strings.Join(lines, "\n")) + "\n"
+}
+
 func buildHandoff(detail request.Detail, phaseCfg config.PhaseConfig, result FinalResult, artifacts []string) string {
 	lines := []string{
 		"# handoff",
@@ -892,6 +1046,25 @@ func buildHandoff(detail request.Detail, phaseCfg config.PhaseConfig, result Fin
 	return strings.Join(lines, "\n") + "\n"
 }
 
+func readLatestHandoff(paths layout.Layout) string {
+	data, err := os.ReadFile(paths.HandoffPath)
+	if err != nil {
+		return ""
+	}
+	return truncatePromptArtifact(string(data))
+}
+
+func trimNonEmpty(items []string) []string {
+	var out []string
+	for _, item := range items {
+		item = strings.TrimSpace(item)
+		if item != "" {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
 func prettyJSON(value any) string {
 	data, err := json.MarshalIndent(value, "", "  ")
 	if err != nil {
@@ -899,6 +1072,8 @@ func prettyJSON(value any) string {
 	}
 	return string(data)
 }
+
+const aiHandoffSchema = `{"type":"object","additionalProperties":false,"properties":{"completed":{"type":"array","items":{"type":"string"}},"evidence":{"type":"array","items":{"type":"string"}},"changed_files":{"type":"array","items":{"type":"string"}},"open_items":{"type":"array","items":{"type":"string"}},"risks":{"type":"array","items":{"type":"string"}},"next_phase_focus":{"type":"string"},"confidence":{"type":"string","enum":["high","medium","low"]}},"required":["completed","evidence","changed_files","open_items","risks","next_phase_focus","confidence"]}`
 
 func readPriorArtifact(paths layout.Layout, status Status, artifactName string) string {
 	for i := len(status.CompletedPhases) - 1; i >= 0; i-- {
@@ -1002,36 +1177,56 @@ func materializeArtifacts(phaseDir, outputFile string, artifacts map[string]stri
 	if err := os.MkdirAll(phaseDir, 0o755); err != nil {
 		return nil, err
 	}
-	keys := make([]string, 0, len(artifacts))
+	type artifactFile struct {
+		name string
+		body string
+	}
+	files := make([]artifactFile, 0, len(artifacts))
+	seen := map[string]struct{}{}
 	for name := range artifacts {
-		keys = append(keys, name)
+		cleanName, ok := cleanArtifactName(name)
+		if !ok {
+			return nil, fmt.Errorf("artifact name %q must be a plain file name", name)
+		}
+		if _, ok := seen[cleanName]; ok {
+			return nil, fmt.Errorf("duplicate artifact file name %q", cleanName)
+		}
+		seen[cleanName] = struct{}{}
+		files = append(files, artifactFile{name: cleanName, body: artifacts[name]})
 	}
 	if strings.TrimSpace(outputFile) != "" {
-		required := filepath.Base(outputFile)
-		found := false
-		for _, name := range keys {
-			if filepath.Base(name) == required {
-				found = true
-				break
-			}
-		}
-		if !found {
+		required := strings.TrimSpace(outputFile)
+		if _, ok := seen[required]; !ok {
 			return nil, fmt.Errorf("phase output is missing required artifact %q", required)
 		}
 	}
-	if len(keys) == 0 {
+	if len(files) == 0 {
 		return nil, nil
 	}
-	sort.Strings(keys)
-	paths := make([]string, 0, len(keys))
-	for _, name := range keys {
-		path := filepath.Join(phaseDir, filepath.Base(name))
-		if err := os.WriteFile(path, []byte(artifacts[name]), 0o644); err != nil {
+	sort.Slice(files, func(i, j int) bool { return files[i].name < files[j].name })
+	paths := make([]string, 0, len(files))
+	for _, file := range files {
+		path := filepath.Join(phaseDir, file.name)
+		if err := os.WriteFile(path, []byte(file.body), 0o644); err != nil {
 			return nil, err
 		}
 		paths = append(paths, path)
 	}
 	return paths, nil
+}
+
+func cleanArtifactName(name string) (string, bool) {
+	name = strings.TrimSpace(name)
+	if name == "" || name == "." || name == ".." {
+		return "", false
+	}
+	if strings.ContainsAny(name, `/\`) {
+		return "", false
+	}
+	if filepath.Base(name) != name {
+		return "", false
+	}
+	return name, true
 }
 
 func mustPhase(phases []config.PhaseConfig, name string) config.PhaseConfig {
@@ -1536,7 +1731,9 @@ func untrackedFileSnippet(executionRoot, file string) string {
 	if err != nil {
 		return ""
 	}
-	defer f.Close()
+	defer func() {
+		_ = f.Close()
+	}()
 	// Read only the bytes we need plus one extra to detect truncation.
 	buf := make([]byte, maxUntrackedSnippetBytes+1)
 	n, err := io.ReadFull(f, buf)

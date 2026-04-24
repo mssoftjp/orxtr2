@@ -133,6 +133,50 @@ func TestValidateRejectsNegativeTimeoutSeconds(t *testing.T) {
 	}
 }
 
+func TestValidateRejectsUnsafePhaseNames(t *testing.T) {
+	cases := []string{
+		"../review",
+		"review/fix",
+		"..",
+		"review fix",
+	}
+	for _, name := range cases {
+		t.Run(name, func(t *testing.T) {
+			cfg := Default(t.TempDir())
+			cfg.Phases[0].Name = name
+			if err := Validate(cfg); err == nil {
+				t.Fatal("expected validation error")
+			}
+		})
+	}
+}
+
+func TestValidateRejectsMismatchedPhaseKindAndMode(t *testing.T) {
+	cfg := Default(t.TempDir())
+	cfg.Phases[0].Mode = "command"
+	if err := Validate(cfg); err == nil {
+		t.Fatal("expected agent command mode validation error")
+	}
+
+	cfg = Default(t.TempDir())
+	cfg.Phases[len(cfg.Phases)-1].Mode = "inspect"
+	if err := Validate(cfg); err == nil {
+		t.Fatal("expected command inspect mode validation error")
+	}
+}
+
+func TestValidateRejectsOutputFilePaths(t *testing.T) {
+	for _, name := range []string{"../plan.md", "nested/plan.md", `nested\plan.md`} {
+		t.Run(name, func(t *testing.T) {
+			cfg := Default(t.TempDir())
+			cfg.Phases[0].OutputFile = name
+			if err := Validate(cfg); err == nil {
+				t.Fatal("expected output_file path validation error")
+			}
+		})
+	}
+}
+
 func TestApplyDefaultsPreservesPartialModelOverrides(t *testing.T) {
 	root := t.TempDir()
 	cfg := Config{

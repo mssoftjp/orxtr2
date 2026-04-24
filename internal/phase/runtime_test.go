@@ -32,11 +32,22 @@ type fakeBroker struct {
 
 func (f *fakeBroker) Check(context.Context, string) error { return nil }
 
+func isHandoffCall(call model.Call) bool {
+	return strings.Contains(call.SchemaJSON, `"next_phase_focus"`)
+}
+
+func handoffRaw() json.RawMessage {
+	return json.RawMessage(`{"completed":["phase summarized"],"evidence":["structured result"],"changed_files":[],"open_items":[],"risks":[],"next_phase_focus":"continue with the next phase","confidence":"medium"}`)
+}
+
 func (f *fakeBroker) Run(_ context.Context, call model.Call) (json.RawMessage, error) {
 	if strings.Contains(call.SchemaJSON, `"done_when"`) {
 		f.compilerCalls++
 		f.compilerRoots = append(f.compilerRoots, call.WorkspaceRoot)
 		return json.RawMessage(`{"goal":"fallback goal","tasks":["task"],"done_when":["tests pass"],"notes":[]}`), nil
+	}
+	if isHandoffCall(call) {
+		return handoffRaw(), nil
 	}
 	if strings.Contains(call.SchemaJSON, `"decision"`) {
 		f.routerCalls++
@@ -83,10 +94,32 @@ type deletingOutputDirBroker struct{}
 func (deletingOutputDirBroker) Check(context.Context, string) error { return nil }
 
 func (deletingOutputDirBroker) Run(_ context.Context, call model.Call) (json.RawMessage, error) {
+	if isHandoffCall(call) {
+		return handoffRaw(), nil
+	}
 	if err := os.RemoveAll(call.OutputDir); err != nil {
 		return nil, err
 	}
 	return json.RawMessage(`{"task_state":"done","verdict":"","summary_md":"implement done","next_action":"acceptance","questions":[],"warnings":[],"artifacts":{"implement.md":"# implement\n"}}`), nil
+}
+
+type handoffCaptureBroker struct {
+	prompt string
+}
+
+func (h *handoffCaptureBroker) Check(context.Context, string) error { return nil }
+
+func (h *handoffCaptureBroker) Run(_ context.Context, call model.Call) (json.RawMessage, error) {
+	h.prompt = call.Prompt
+	return json.RawMessage(`{"completed":["checked the implementation"],"evidence":["check.md summarized the weak evidence"],"changed_files":["main.go"],"open_items":["tests still need a stronger signal"],"risks":["verification is partial"],"next_phase_focus":"inspect the weak evidence","confidence":"low"}`), nil
+}
+
+type handoffFailBroker struct{}
+
+func (handoffFailBroker) Check(context.Context, string) error { return nil }
+
+func (handoffFailBroker) Run(context.Context, model.Call) (json.RawMessage, error) {
+	return nil, errors.New("handoff compiler failed")
 }
 
 func TestRuntimeRunWritesCurrentLayout(t *testing.T) {
@@ -915,6 +948,9 @@ func TestBuildPhasePromptIncludesStructuredDetailAndDiff(t *testing.T) {
 	if err := paths.EnsureRunDirs(); err != nil {
 		t.Fatalf("EnsureRunDirs: %v", err)
 	}
+	if err := os.WriteFile(paths.HandoffPath, []byte("# handoff\n\n## Next Phase Focus\nReview the translated handoff.\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile(handoff): %v", err)
+	}
 	planDir := paths.PhaseDir(1, "plan")
 	if err := os.MkdirAll(planDir, 0o755); err != nil {
 		t.Fatalf("MkdirAll(planDir): %v", err)
@@ -947,6 +983,8 @@ func TestBuildPhasePromptIncludesStructuredDetailAndDiff(t *testing.T) {
 		"- do not add dependencies",
 		"## Raw request",
 		"please fix it",
+		"## AI handoff from previous phase",
+		"Review the translated handoff.",
 		"## Plan artifact",
 		"P-1 tests pass",
 		"## Working tree changes",
@@ -959,6 +997,72 @@ func TestBuildPhasePromptIncludesStructuredDetailAndDiff(t *testing.T) {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("prompt missing %q:\n%s", want, prompt)
 		}
+	}
+}
+
+func TestBuildAIHandoffUsesBrokerTranslation(t *testing.T) {
+	broker := &handoffCaptureBroker{}
+	rt := Runtime{Broker: broker}
+	body, err := rt.buildHandoff(context.Background(), config.ModelConfig{Provider: "codex", Model: "gpt-5.4", Effort: "high"}, request.Detail{
+		Goal:     "Ship it",
+		Tasks:    []string{"implement"},
+		DoneWhen: []string{"tests pass"},
+	}, config.PhaseConfig{Name: "check", Purpose: "Verify", OutputFile: "check.md"}, FinalResult{
+		TaskState: "done",
+		Verdict:   "partial",
+		SummaryMD: "check found weak evidence",
+	}, []string{"/repo/.orxtr2/current/phases/03-check/check.md"}, "main.go | 2 ++", "/repo", true)
+	if err != nil {
+		t.Fatalf("buildHandoff: %v", err)
+	}
+	for _, want := range []string{
+		"## Completed",
+		"checked the implementation",
+		"## Open Items",
+		"tests still need a stronger signal",
+		"## Next Phase Focus",
+		"inspect the weak evidence",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("handoff missing %q:\n%s", want, body)
+		}
+	}
+	for _, want := range []string{"# orxtr2 handoff compiler", "## Structured result", "check found weak evidence", "main.go | 2 ++"} {
+		if !strings.Contains(broker.prompt, want) {
+			t.Fatalf("handoff prompt missing %q:\n%s", want, broker.prompt)
+		}
+	}
+}
+
+func TestBuildAIHandoffFallsBackWhenBrokerFails(t *testing.T) {
+	rt := Runtime{Broker: handoffFailBroker{}}
+	body, err := rt.buildHandoff(context.Background(), config.ModelConfig{Provider: "codex"}, request.Detail{Goal: "Ship it"}, config.PhaseConfig{Name: "plan"}, FinalResult{
+		SummaryMD:  "plan done",
+		NextAction: "implement",
+	}, nil, "", "/repo", true)
+	if err == nil {
+		t.Fatal("expected handoff broker error")
+	}
+	if !strings.Contains(body, "## Latest Phase") || !strings.Contains(body, "plan done") {
+		t.Fatalf("fallback handoff = %s", body)
+	}
+}
+
+func TestBuildAIHandoffSkipsCompileWhenDisabled(t *testing.T) {
+	broker := &handoffCaptureBroker{}
+	rt := Runtime{Broker: broker}
+	body, err := rt.buildHandoff(context.Background(), config.ModelConfig{Provider: "codex"}, request.Detail{Goal: "Ship it"}, config.PhaseConfig{Name: "acceptance"}, FinalResult{
+		TaskState: "done",
+		SummaryMD: "acceptance done",
+	}, nil, "main.go | 2 ++", "/repo", false)
+	if err != nil {
+		t.Fatalf("buildHandoff: %v", err)
+	}
+	if broker.prompt != "" {
+		t.Fatalf("handoff compiler should not have been called, prompt=%q", broker.prompt)
+	}
+	if !strings.Contains(body, "acceptance done") {
+		t.Fatalf("fallback handoff = %s", body)
 	}
 }
 
@@ -1390,6 +1494,27 @@ func TestMaterializeArtifactsRecreatesPhaseDir(t *testing.T) {
 	}
 	if string(body) != "summary\n" {
 		t.Fatalf("artifact body = %q", string(body))
+	}
+}
+
+func TestMaterializeArtifactsRejectsUnsafeNames(t *testing.T) {
+	for _, name := range []string{"../implement.md", "nested/implement.md", `nested\implement.md`, ".."} {
+		t.Run(name, func(t *testing.T) {
+			_, err := materializeArtifacts(t.TempDir(), "implement.md", map[string]string{name: "summary\n"})
+			if err == nil {
+				t.Fatal("expected unsafe artifact name error")
+			}
+		})
+	}
+}
+
+func TestMaterializeArtifactsRejectsTrimmedNameCollisions(t *testing.T) {
+	_, err := materializeArtifacts(t.TempDir(), "implement.md", map[string]string{
+		"implement.md":  "summary\n",
+		" implement.md": "other\n",
+	})
+	if err == nil {
+		t.Fatal("expected duplicate artifact name error")
 	}
 }
 
@@ -1974,6 +2099,9 @@ type blockingPhaseBroker struct {
 func (b *blockingPhaseBroker) Check(context.Context, string) error { return nil }
 
 func (b *blockingPhaseBroker) Run(_ context.Context, call model.Call) (json.RawMessage, error) {
+	if isHandoffCall(call) {
+		return handoffRaw(), nil
+	}
 	if strings.Contains(call.SchemaJSON, `"decision"`) {
 		b.routerCalls++
 		if b.routerCalls == 1 {
@@ -1996,6 +2124,9 @@ func (b *contextAwareBlockingBroker) Run(ctx context.Context, call model.Call) (
 	if strings.Contains(call.SchemaJSON, `"done_when"`) {
 		return json.RawMessage(`{"goal":"goal","tasks":["task"],"done_when":["done"],"notes":[]}`), nil
 	}
+	if isHandoffCall(call) {
+		return handoffRaw(), nil
+	}
 	if strings.Contains(call.SchemaJSON, `"decision"`) {
 		return json.RawMessage(`{"decision":"done","next_phase":"","reason":"complete","questions":[]}`), nil
 	}
@@ -2017,6 +2148,9 @@ type phaseErrorBroker struct{}
 func (p *phaseErrorBroker) Check(context.Context, string) error { return nil }
 
 func (p *phaseErrorBroker) Run(_ context.Context, call model.Call) (json.RawMessage, error) {
+	if isHandoffCall(call) {
+		return handoffRaw(), nil
+	}
 	if strings.Contains(call.SchemaJSON, `"decision"`) {
 		return json.RawMessage(`{"decision":"done","next_phase":"","reason":"complete","questions":[]}`), nil
 	}
@@ -2037,6 +2171,9 @@ func (d *diagnosticPhaseBroker) Run(_ context.Context, call model.Call) (json.Ra
 	if strings.Contains(call.SchemaJSON, `"done_when"`) {
 		return json.RawMessage(`{"goal":"goal","tasks":["task"],"done_when":["tests pass"],"notes":[]}`), nil
 	}
+	if isHandoffCall(call) {
+		return handoffRaw(), nil
+	}
 	if strings.Contains(call.SchemaJSON, `"decision"`) {
 		return json.RawMessage(`{"decision":"done","next_phase":"","reason":"complete","questions":[]}`), nil
 	}
@@ -2054,6 +2191,9 @@ type warningBroker struct {
 func (w *warningBroker) Check(context.Context, string) error { return nil }
 
 func (w *warningBroker) Run(_ context.Context, call model.Call) (json.RawMessage, error) {
+	if isHandoffCall(call) {
+		return handoffRaw(), nil
+	}
 	if strings.Contains(call.SchemaJSON, `"decision"`) {
 		w.routerCalls++
 		return json.RawMessage(`{"decision":"done","next_phase":"","reason":"complete","questions":[]}`), nil
@@ -2083,6 +2223,9 @@ type acceptanceRetryBroker struct {
 func (a *acceptanceRetryBroker) Check(context.Context, string) error { return nil }
 
 func (a *acceptanceRetryBroker) Run(_ context.Context, call model.Call) (json.RawMessage, error) {
+	if isHandoffCall(call) {
+		return handoffRaw(), nil
+	}
 	if strings.Contains(call.SchemaJSON, `"decision"`) {
 		a.routerCalls++
 		return nil, errors.New("router unavailable")
@@ -2124,6 +2267,9 @@ func (r *reReviewBroker) Run(_ context.Context, call model.Call) (json.RawMessag
 	if strings.Contains(call.SchemaJSON, `"done_when"`) {
 		return json.RawMessage(`{"goal":"goal","tasks":["task"],"done_when":["fixed.txt exists"],"notes":[]}`), nil
 	}
+	if isHandoffCall(call) {
+		return handoffRaw(), nil
+	}
 	if strings.Contains(call.SchemaJSON, `"decision"`) {
 		return nil, errors.New("router should not be needed")
 	}
@@ -2164,6 +2310,9 @@ func (s *semanticRetryBroker) Check(context.Context, string) error { return nil 
 func (s *semanticRetryBroker) Run(_ context.Context, call model.Call) (json.RawMessage, error) {
 	if strings.Contains(call.SchemaJSON, `"done_when"`) {
 		return json.RawMessage(`{"goal":"goal","tasks":["task"],"done_when":["fixed.txt exists"],"notes":[]}`), nil
+	}
+	if isHandoffCall(call) {
+		return handoffRaw(), nil
 	}
 	if strings.Contains(call.SchemaJSON, `"decision"`) {
 		return nil, errors.New("router should not be needed")

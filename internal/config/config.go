@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode"
 )
 
 const (
@@ -266,13 +267,16 @@ func Validate(cfg Config) error {
 	}
 	seen := map[string]struct{}{}
 	for _, phase := range cfg.Phases {
+		if strings.TrimSpace(phase.Name) == "" {
+			return errors.New("phase name is required")
+		}
+		if !validPhaseName(phase.Name) {
+			return fmt.Errorf("phase %q has invalid name: use only letters, digits, dots, underscores, and hyphens", phase.Name)
+		}
 		if _, ok := seen[phase.Name]; ok {
 			return fmt.Errorf("duplicate phase %q", phase.Name)
 		}
 		seen[phase.Name] = struct{}{}
-		if strings.TrimSpace(phase.Name) == "" {
-			return errors.New("phase name is required")
-		}
 		switch phase.Kind {
 		case "agent", "command":
 		default:
@@ -282,6 +286,12 @@ func Validate(cfg Config) error {
 		case "inspect", "mutate", "command":
 		default:
 			return fmt.Errorf("phase %q has invalid mode %q", phase.Name, phase.Mode)
+		}
+		if phase.Kind == "agent" && phase.Mode == "command" {
+			return fmt.Errorf("phase %q kind agent cannot use mode command", phase.Name)
+		}
+		if phase.Kind == "command" && phase.Mode != "command" {
+			return fmt.Errorf("phase %q kind command requires mode command", phase.Name)
 		}
 		if phase.Kind == "agent" {
 			if strings.TrimSpace(phase.Provider) == "" && strings.TrimSpace(cfg.DefaultProvider) == "" {
@@ -299,6 +309,9 @@ func Validate(cfg Config) error {
 		if strings.TrimSpace(phase.OutputFile) == "" {
 			return fmt.Errorf("phase %q output_file is required", phase.Name)
 		}
+		if !validOutputFileName(phase.OutputFile) {
+			return fmt.Errorf("phase %q output_file must be a plain file name", phase.Name)
+		}
 		if phase.MaxRuns <= 0 {
 			return fmt.Errorf("phase %q max_runs must be positive", phase.Name)
 		}
@@ -307,6 +320,35 @@ func Validate(cfg Config) error {
 		}
 	}
 	return nil
+}
+
+func validPhaseName(name string) bool {
+	name = strings.TrimSpace(name)
+	if name == "" || name == "." || name == ".." {
+		return false
+	}
+	for _, r := range name {
+		switch {
+		case unicode.IsLetter(r), unicode.IsDigit(r):
+			continue
+		case r == '-', r == '_', r == '.':
+			continue
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func validOutputFileName(name string) bool {
+	name = strings.TrimSpace(name)
+	if name == "" || name == "." || name == ".." {
+		return false
+	}
+	if strings.ContainsAny(name, `/\`) {
+		return false
+	}
+	return filepath.Base(name) == name
 }
 
 func ResolvePhases(cfg Config) []PhaseConfig {

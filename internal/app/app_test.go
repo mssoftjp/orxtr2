@@ -56,6 +56,9 @@ func (b *blockingRunBroker) Run(_ context.Context, call model.Call) (json.RawMes
 	if strings.Contains(call.SchemaJSON, `"done_when"`) {
 		return json.RawMessage(`{"goal":"goal","tasks":["task"],"done_when":["done"],"notes":[]}`), nil
 	}
+	if strings.Contains(call.SchemaJSON, `"next_phase_focus"`) {
+		return json.RawMessage(`{"completed":["phase summarized"],"evidence":["structured result"],"changed_files":[],"open_items":[],"risks":[],"next_phase_focus":"continue","confidence":"medium"}`), nil
+	}
 	if strings.Contains(call.SchemaJSON, `"decision"`) {
 		return json.RawMessage(`{"decision":"done","next_phase":"","reason":"complete","questions":[]}`), nil
 	}
