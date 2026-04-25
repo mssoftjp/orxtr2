@@ -133,6 +133,7 @@ Each workspace allows one active `orxtr2 run` at a time. Use a separate clone if
       request.md
       detail.json
       status.json
+      trace.jsonl
       worktree.json
       phase-catalog.json
       context/
@@ -210,6 +211,8 @@ Finished runs also include a deterministic quality gate under `current_run.quali
 - `not_done`: the run ended before a completed outcome
 
 Non-verified completions are also surfaced as `quality gate:` warnings so plain `orxtr2 run` output does not hide weak evidence.
+
+Each run also writes `.orxtr2/current/trace.jsonl`, a compact event log for run start, phase start/completion, router decisions, and quality-gate outcomes. Trace write failures are warnings only; they do not block the main run.
 
 After each completed phase, `orxtr2` asks the router model to compile an AI handoff under `.orxtr2/current/context/handoff.md`. The handoff translates the raw phase result, generated artifacts, and working-tree evidence into a concise bridge for the next phase: completed work, evidence, changed files, open items, risks, confidence, and the next phase's focus. If handoff generation fails, `orxtr2` falls back to a deterministic handoff so the run can keep moving.
 

@@ -157,6 +157,7 @@ func TestRuntimeRunWritesCurrentLayout(t *testing.T) {
 	}
 	for _, path := range []string{
 		filepath.Join(root, ".orxtr2", "current", "detail.json"),
+		filepath.Join(root, ".orxtr2", "current", "trace.jsonl"),
 		filepath.Join(root, ".orxtr2", "current", "phases", "01-plan", "plan.md"),
 		filepath.Join(root, ".orxtr2", "current", "phases", "02-implement", "implement.md"),
 		filepath.Join(root, ".orxtr2", "current", "phases", "04-inspect", "inspect.md"),
@@ -166,6 +167,15 @@ func TestRuntimeRunWritesCurrentLayout(t *testing.T) {
 	} {
 		if _, err := os.Stat(path); err != nil {
 			t.Fatalf("missing %s: %v", path, err)
+		}
+	}
+	traceBody, err := os.ReadFile(filepath.Join(root, ".orxtr2", "current", "trace.jsonl"))
+	if err != nil {
+		t.Fatalf("ReadFile(trace): %v", err)
+	}
+	for _, want := range []string{`"event":"run_started"`, `"event":"phase_started"`, `"event":"phase_completed"`, `"event":"router_decision"`, `"event":"quality_gate"`} {
+		if !strings.Contains(string(traceBody), want) {
+			t.Fatalf("trace missing %q:\n%s", want, string(traceBody))
 		}
 	}
 }

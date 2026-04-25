@@ -280,6 +280,7 @@ func (a App) runShow(args []string, stdout, stderr io.Writer) int {
 		writef(stdout, "backup: %s\n", report.Backup.Summary)
 		writef(stdout, "backup_next: %s\n", report.Backup.NextPath)
 		writef(stdout, "updated_at: %s\n", firstOrNone(report.CurrentRun.UpdatedAt))
+		writef(stdout, "trace: %s\n", report.CurrentRun.TracePath)
 		writef(stdout, "summary: %s\n", firstOrNone(report.CurrentRun.Summary))
 		return 0
 	case "detail":
@@ -627,6 +628,7 @@ type configSourceView struct {
 type currentRunView struct {
 	Present         bool               `json:"present"`
 	StatusPath      string             `json:"status_path"`
+	TracePath       string             `json:"trace_path"`
 	RunState        string             `json:"run_state"`
 	TaskState       string             `json:"task_state"`
 	Quality         *phase.QualityGate `json:"quality,omitempty"`
@@ -850,7 +852,7 @@ func worktreeSummary(info phaseWorktreeInfo) string {
 }
 
 func newCurrentRunView(path string, status *phase.Status) currentRunView {
-	view := currentRunView{Present: status != nil, StatusPath: path, Warnings: []string{}, PhaseRuns: map[string]int{}, CompletedPhases: []string{}}
+	view := currentRunView{Present: status != nil, StatusPath: path, TracePath: filepath.Join(filepath.Dir(path), "trace.jsonl"), Warnings: []string{}, PhaseRuns: map[string]int{}, CompletedPhases: []string{}}
 	if status == nil {
 		return view
 	}

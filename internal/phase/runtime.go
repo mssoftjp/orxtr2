@@ -101,6 +101,22 @@ type InputsRecord struct {
 	RouterContext     string   `json:"router_context"`
 }
 
+type TraceEvent struct {
+	Version           int            `json:"version"`
+	Event             string         `json:"event"`
+	At                string         `json:"at"`
+	Phase             string         `json:"phase,omitempty"`
+	TaskState         string         `json:"task_state,omitempty"`
+	Verdict           string         `json:"verdict,omitempty"`
+	Decision          string         `json:"decision,omitempty"`
+	NextPhase         string         `json:"next_phase,omitempty"`
+	Completion        string         `json:"completion,omitempty"`
+	VerificationLevel string         `json:"verification_level,omitempty"`
+	Confidence        string         `json:"confidence,omitempty"`
+	Summary           string         `json:"summary,omitempty"`
+	Detail            map[string]any `json:"detail,omitempty"`
+}
+
 type Runtime struct {
 	Broker model.Broker
 	Now    func() time.Time
@@ -253,6 +269,15 @@ func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) 
 	if err := runLayout.WriteJSON(runLayout.StatusPath, status); err != nil {
 		return FinalResult{}, err
 	}
+	r.trace(runLayout, &status, TraceEvent{
+		Event: "run_started",
+		Detail: map[string]any{
+			"execution_root": executionRoot,
+			"worktree_mode":  wt.Mode,
+			"worktree_root":  worktreeRoot,
+			"provider_hint":  opts.ProviderHint,
+		},
+	})
 	if err := runLayout.ActivateRun(); err != nil {
 		return FinalResult{}, err
 	}
@@ -279,6 +304,16 @@ func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) 
 		status.PhaseRuns[phaseCfg.Name]++
 		status.Warnings = append(status.Warnings, execution.Warnings...)
 		status.UpdatedAt = r.now().Format(time.RFC3339)
+		r.trace(activeLayout, &status, TraceEvent{
+			Event: "phase_started",
+			Phase: phaseCfg.Name,
+			Detail: map[string]any{
+				"step":     step,
+				"provider": phaseCfg.Provider,
+				"model":    phaseCfg.Model,
+				"mode":     phaseCfg.Mode,
+			},
+		})
 		if err := activeLayout.WriteJSON(activeLayout.StatusPath, status); err != nil {
 			return FinalResult{}, err
 		}
@@ -364,6 +399,17 @@ func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) 
 		status.Summary = result.SummaryMD
 		status.Warnings = append(status.Warnings, phaseWarnings(phaseCfg, result.Warnings)...)
 		status.UpdatedAt = r.now().Format(time.RFC3339)
+		r.trace(activeLayout, &status, TraceEvent{
+			Event:     "phase_completed",
+			Phase:     phaseCfg.Name,
+			TaskState: result.TaskState,
+			Verdict:   result.Verdict,
+			Summary:   result.SummaryMD,
+			Detail: map[string]any{
+				"artifact_count": len(artifactPaths),
+				"result_path":    resultPath,
+			},
+		})
 		if err := activeLayout.WriteJSON(activeLayout.StatusPath, status); err != nil {
 			return FinalResult{}, r.failRun(activeLayout, &status, "retryable_error", err)
 		}
@@ -402,10 +448,33 @@ func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) 
 		}
 		status.LastRouterPath = routePath
 		status.UpdatedAt = r.now().Format(time.RFC3339)
+		r.trace(activeLayout, &status, TraceEvent{
+			Event:     "router_decision",
+			Phase:     phaseCfg.Name,
+			Decision:  decision.Decision,
+			NextPhase: decision.NextPhase,
+			Summary:   decision.Reason,
+			Detail: map[string]any{
+				"source":      decision.Source,
+				"reason_code": decision.ReasonCode,
+			},
+		})
 		if decision.Decision != "continue" {
 			quality := evaluateQualityGate(detail, opts.Config, status, phaseCfg, result, handoff, decision)
 			status.Quality = &quality
 			status.Warnings = append(status.Warnings, qualityWarnings(quality)...)
+			r.trace(activeLayout, &status, TraceEvent{
+				Event:             "quality_gate",
+				Phase:             phaseCfg.Name,
+				Completion:        quality.Completion,
+				VerificationLevel: quality.VerificationLevel,
+				Confidence:        quality.Confidence,
+				Detail: map[string]any{
+					"reasons":    quality.Reasons,
+					"open_items": quality.OpenItems,
+					"risks":      quality.Risks,
+				},
+			})
 			status.RunState = "finished"
 			status.TaskState = decision.Decision
 			status.FinishedAt = r.now().Format(time.RFC3339)
@@ -1437,6 +1506,41 @@ func (r Runtime) now() time.Time {
 		return r.Now()
 	}
 	return time.Now().UTC()
+}
+
+func (r Runtime) trace(paths layout.Layout, status *Status, event TraceEvent) {
+	if err := r.appendTrace(paths, event); err != nil && status != nil {
+		status.Warnings = append(status.Warnings, "trace write failed: "+err.Error())
+	}
+}
+
+func (r Runtime) appendTrace(paths layout.Layout, event TraceEvent) error {
+	event.Event = strings.TrimSpace(event.Event)
+	if event.Event == "" {
+		return nil
+	}
+	event.Version = 1
+	if strings.TrimSpace(event.At) == "" {
+		event.At = r.now().Format(time.RFC3339)
+	}
+	if err := os.MkdirAll(filepath.Dir(paths.TracePath), 0o755); err != nil {
+		return err
+	}
+	data, err := json.Marshal(event)
+	if err != nil {
+		return err
+	}
+	f, err := os.OpenFile(paths.TracePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = f.Close()
+	}()
+	if _, err := f.Write(append(data, '\n')); err != nil {
+		return err
+	}
+	return nil
 }
 
 func newRunID(now time.Time) string {
