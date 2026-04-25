@@ -285,6 +285,18 @@ func (a App) runShow(args []string, stdout, stderr io.Writer) int {
 		return 0
 	case "detail":
 		return printCurrentFile(stdout, stderr, l.DetailPath, "no current run detail")
+	case "trace":
+		if *jsonOut {
+			events, err := readTraceEvents(l.TracePath)
+			if err != nil {
+				writeln(stderr, err)
+				return 1
+			}
+			return writeJSON(stdout, stderr, events)
+		}
+		return printCurrentFile(stdout, stderr, l.TracePath, "no current run trace")
+	case "lessons":
+		return printCurrentFile(stdout, stderr, l.LessonsPath, "no current run lessons")
 	case "config":
 		if source.Kind == "default" {
 			if cfgErr != nil {
@@ -355,7 +367,7 @@ func (a App) runShow(args []string, stdout, stderr io.Writer) int {
 		writef(stdout, "latest phase output for %s: %s\n", rest[0], matches[len(matches)-1])
 		return 0
 	default:
-		writeln(stderr, "show [status|detail|config|router|phase <name>] [--json]")
+		writeln(stderr, "show [status|detail|trace|lessons|config|router|health|phase <name>] [--json]")
 		return 1
 	}
 }
@@ -1020,6 +1032,29 @@ func checkTraceFile(path string) healthCheck {
 	}
 	check.Status = "ok"
 	return check
+}
+
+func readTraceEvents(path string) ([]phase.TraceEvent, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return []phase.TraceEvent{}, nil
+		}
+		return nil, err
+	}
+	var events []phase.TraceEvent
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var event phase.TraceEvent
+		if err := json.Unmarshal([]byte(line), &event); err != nil {
+			return nil, err
+		}
+		events = append(events, event)
+	}
+	return events, nil
 }
 
 func formatPhaseRuns(runs map[string]int) string {

@@ -91,6 +91,8 @@ Core commands:
 ./orxtr2 show status
 ./orxtr2 show status --json
 ./orxtr2 show detail
+./orxtr2 show trace --json
+./orxtr2 show lessons
 ./orxtr2 show config
 ./orxtr2 show router --json
 ./orxtr2 show health --json
