@@ -10,9 +10,9 @@ Environment overrides:
   GO               Go binary to use (default: go)
   GOOS             Target OS
   GOARCH           Target architecture
-  VERSION          Reserved for release workflows
-  COMMIT           Reserved for release workflows
-  DATE             Reserved for release workflows
+  VERSION          Build version (default: VERSION file or dev)
+  COMMIT           Build commit (default: current git commit or unknown)
+  DATE             Build date (default: current UTC time)
 EOF
 	exit 1
 }
@@ -40,10 +40,31 @@ done
 script_dir=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
 repo_root=$(CDPATH= cd -- "$script_dir/.." && pwd)
 go_bin=${GO:-go}
+version=${VERSION:-}
+commit=${COMMIT:-}
+date=${DATE:-}
+
+if [ -z "$version" ] && [ -f "$repo_root/VERSION" ]; then
+	version=$(tr -d '[:space:]' <"$repo_root/VERSION")
+fi
+if [ -z "$version" ]; then
+	version=dev
+fi
+if [ -z "$commit" ]; then
+	commit=$(git -C "$repo_root" rev-parse --short HEAD 2>/dev/null || true)
+fi
+if [ -z "$commit" ]; then
+	commit=unknown
+fi
+if [ -z "$date" ]; then
+	date=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+fi
+
+ldflags="-X github.com/mssoftjp/orxtr2/internal/version.Version=$version -X github.com/mssoftjp/orxtr2/internal/version.Commit=$commit -X github.com/mssoftjp/orxtr2/internal/version.Date=$date"
 
 cd "$repo_root"
 mkdir -p "$(dirname "$output")"
 env GOOS="${GOOS:-}" GOARCH="${GOARCH:-}" \
-	"$go_bin" build -o "$output" ./cmd/orxtr2
+	"$go_bin" build -ldflags "$ldflags" -o "$output" ./cmd/orxtr2
 
 printf '%s\n' "$output"

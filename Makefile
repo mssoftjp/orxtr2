@@ -1,15 +1,16 @@
-.PHONY: build install test cover lint deps ci hooks release-archive
+.PHONY: build install test cover lint deps ci hooks tools release-check release-smoke release-archive
 
 GO ?= go
 PREFIX ?= $(HOME)/.local
 BINDIR ?= $(PREFIX)/bin
 BIN ?= $(CURDIR)/orxtr2
 DIST_DIR ?= $(CURDIR)/dist
-VERSION ?=
+VERSION ?= $(shell sed -n '1p' VERSION 2>/dev/null)
 COMMIT ?=
 DATE ?=
 GOOS ?=
 GOARCH ?=
+GOLANGCI_LINT_VERSION ?= v2.11.4
 
 build:
 	GO="$(GO)" GOOS="$(GOOS)" GOARCH="$(GOARCH)" VERSION="$(VERSION)" COMMIT="$(COMMIT)" DATE="$(DATE)" \
@@ -31,10 +32,25 @@ lint:
 deps:
 	GO="$(GO)" ./scripts/check-go-mod-clean.sh
 
-ci: lint test deps
+ci:
+	./scripts/ci.sh
+
+tools:
+	$(GO) install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION)
 
 hooks:
 	git config core.hooksPath .githooks
+
+release-check:
+	./scripts/check-release-ready.sh
+
+release-smoke:
+	@base_version="$(VERSION)"; \
+	case "$$base_version" in v*) version="$$base_version-smoke" ;; *) version="v$$base_version-smoke" ;; esac; \
+	goos="$${GOOS:-$$($(GO) env GOOS)}"; \
+	goarch="$${GOARCH:-$$($(GO) env GOARCH)}"; \
+	echo "release smoke: $$version $$goos/$$goarch"; \
+	$(MAKE) release-archive VERSION="$$version" GOOS="$$goos" GOARCH="$$goarch" DIST_DIR="$(DIST_DIR)/smoke"
 
 release-archive:
 	@[ -n "$(VERSION)" ] || (echo "VERSION is required, e.g. make release-archive VERSION=v0.1.0 GOOS=darwin GOARCH=arm64" >&2; exit 1)

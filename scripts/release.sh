@@ -31,19 +31,7 @@ if [ -n "$(git status --porcelain)" ]; then
   exit 1
 fi
 
-if git rev-parse "$version" >/dev/null 2>&1; then
-  echo "Error: tag $version already exists."
-  exit 1
-fi
-
-if [ "$prerelease" = false ] && ! grep -q "$version" CHANGELOG.md 2>/dev/null; then
-  echo ""
-  echo "Warning: CHANGELOG.md does not mention $version."
-  echo "Consider updating CHANGELOG.md before releasing."
-  echo ""
-  read -r -p "Continue anyway? [y/N] " confirm
-  [ "$confirm" = "y" ] || [ "$confirm" = "Y" ] || exit 1
-fi
+./scripts/check-release-ready.sh --require-new-tag "$version"
 
 echo ""
 echo "Running tests..."

@@ -1,14 +1,60 @@
 # orxtr2
 
-`orxtr2` is a local CLI for codex-first workspace execution. It keeps the runtime contract small: one request, one active run per workspace, deterministic phase routing on the happy path, and readable artifacts under `.orxtr2/current/`.
+`orxtr2` is a local CLI orchestrator for letting AI agents work through a
+workspace change from request to verification.
+
+It is intentionally small: one request, one active run per workspace, a readable
+phase flow, and all runtime artifacts kept under `.orxtr2/current/`. The goal is
+not to hide what the agent did, but to make it easy to inspect, retry, and judge
+whether the result is actually good enough to trust.
+
+## What It Does
+
+Use `orxtr2` when you want an agent to take a vague or concrete request such as
+"improve this CLI", "make this small app", or "review and fix the security
+issues", then move through planning, implementation, inspection, review, fixes,
+and acceptance checks.
+
+The default flow is:
+
+```text
+plan -> implement -> check -> inspect -> review -> fix -> inspect2 -> acceptance
+```
+
+In practice this means:
+
+- `plan` turns your request into a concrete checklist.
+- `implement` makes the change.
+- `check` verifies the implementation against the checklist.
+- `inspect` fills obvious gaps before deeper review.
+- `review` looks for correctness, completeness, regressions, and risks.
+- `fix` addresses review findings.
+- `inspect2` checks the post-fix state when fixes were needed.
+- `acceptance` runs configured local shell commands such as tests and builds.
+
+The router mostly follows deterministic rules. A model-based router is reserved
+for edge cases where the fixed policy is not enough.
+
+## Relationship To orxtr
+
+`orxtr2` is not intended to be a smaller clone of `orxtr`. It is a narrower
+execution loop.
+
+If `orxtr` is the broader mission-management layer, `orxtr2` is the local tool
+for one request at a time: make the change, keep the process visible, run the
+checks, and leave enough evidence for a human to decide whether the result is
+trustworthy.
 
 ## Requirements
 
 - Go 1.26+
 - git
-- Unix-like platform for `orxtr2 run` (`run.lock` and acceptance execution are only supported on Unix-like systems in this build)
+- Unix-like platform for `orxtr2 run`
 - `codex` CLI for the default runtime
-- `claude` CLI is optional; the default `plan` and `review` phases prefer Claude Opus 4.6 and fall back to Codex when needed
+- Optional: `claude` CLI
+
+The default `plan` and `review` phases prefer Claude Opus 4.6 and fall back to
+Codex when Claude is unavailable. Other default agent phases use Codex.
 
 ## Quick Start
 
@@ -16,123 +62,214 @@ Build the local binary:
 
 ```bash
 make build
-./orxtr2 init
-./orxtr2 doctor
-./orxtr2 run "README と CLI の説明を最新化する"
-./orxtr2 show status
-./orxtr2 show router --json
 ```
 
-Run without building if you prefer:
+Initialize a workspace:
 
 ```bash
-go run ./cmd/orxtr2 init
-go run ./cmd/orxtr2 doctor --json
-go run ./cmd/orxtr2 run -f request.md
-go run ./cmd/orxtr2 show detail
-go run ./cmd/orxtr2 show phase implement
+./orxtr2 init
 ```
 
-Install to `~/.local/bin`:
+Check that providers, config, worktree policy, and acceptance commands look
+healthy:
+
+```bash
+./orxtr2 doctor
+```
+
+Run a task:
+
+```bash
+./orxtr2 run "README と CLI の説明を最新化する"
+```
+
+Inspect the result:
+
+```bash
+./orxtr2 show status
+./orxtr2 show phase review
+./orxtr2 show lessons
+```
+
+Install to `~/.local/bin` if you want `orxtr2` on your `PATH`:
 
 ```bash
 make install
 ```
 
-## Default Flow
+You can also run without building:
 
-The default phase catalog is:
-
-```text
-plan -> implement -> check -> inspect -> review -> fix -> inspect2 -> acceptance
+```bash
+go run ./cmd/orxtr2 init
+go run ./cmd/orxtr2 doctor
+go run ./cmd/orxtr2 run -f request.md
 ```
 
-Each phase also supports optional `timeout_seconds`; `0` keeps the current no-timeout behavior.
+## A Good First Request
 
-Default provider policy:
+Inline requests are fine:
 
-| Phase | Kind | Default | Fallback |
-| --- | --- | --- | --- |
-| `plan` | agent / inspect | `claude-opus-4-6 high` | `codex gpt-5.4 high` |
-| `implement` | agent / mutate | `codex gpt-5.4 medium` | none |
-| `check` | agent / inspect | `codex gpt-5.4-mini medium` | none |
-| `inspect` | agent / mutate | `codex gpt-5.4-mini medium` | none |
-| `review` | agent / inspect | `claude-opus-4-6 high` | `codex gpt-5.4 high` |
-| `fix` | agent / mutate | `codex gpt-5.4 medium` | none |
-| `inspect2` | agent / mutate | `codex gpt-5.4-mini medium` | none |
-| `acceptance` | command | configured shell commands | none |
+```bash
+./orxtr2 run "Fix the failing tests and keep the change minimal."
+```
 
-Deterministic routing rules:
+For anything important, a request file is easier to review:
 
-- normal path: `plan -> implement -> check -> inspect -> review -> fix -> inspect2 -> acceptance`
-- `check` or `review` with retryable insufficiency routes to `fix`
-- `inspect` supplements gaps left by `check` before `review`
-- `review` with `clean` skips both `fix` and `inspect2` and continues to `acceptance`
-- `fix` reruns the nearest earlier `review*` while that review still has budget
-- `inspect2` is only meaningful after `fix` and runs before `acceptance` on the post-fix path
-- a final `review` pass with `issues_found` blocks instead of chaining into another unchecked acceptance path
-- acceptance failure retries from `implement` while its run budget remains
+```bash
+./orxtr2 run -f request.md
+```
 
-The router model is reserved for exception handling when the deterministic policy is not enough.
+Suggested request format:
+
+```markdown
+# Goal
+
+Make the CLI easier to use for first-time users.
+
+# Tasks
+
+- Rewrite README.md from a user perspective.
+- Keep command examples accurate.
+- Explain how to inspect results and judge quality.
+
+# Done when
+
+- The README has a clear quick start.
+- The runtime artifacts and safety model are documented.
+- The verification commands still match the Makefile and CLI.
+
+# Constraints
+
+- Do not change CLI behavior.
+- Keep wording direct and practical.
+```
+
+The parser accepts structured Markdown headings, plain labels, and Japanese
+labels. Examples include:
+
+- `Goal:`, `Tasks:`, `Done when:`, `Constraints:`
+- `Forbidden actions:`, `Allowed assumptions:`
+- `目的:`, `やること:`, `終わり:`, `禁止:`, `前提:`, `メモ:`
+
+If the request is fuzzy, `orxtr2` asks the compiler model to normalize it into a
+goal, tasks, and done criteria. If that compiler pass is unavailable, the run
+continues with a conservative fallback and records the fallback in
+`.orxtr2/current/detail.json`.
 
 ## Commands
 
-Core commands:
+Main commands:
 
 ```bash
-./orxtr2 init
-./orxtr2 doctor
-./orxtr2 doctor --json
-./orxtr2 run "request text"
-./orxtr2 run -f request.md
-./orxtr2 run --provider codex "force all agent phases onto codex"
-./orxtr2 run --worktree off "run in place"
-./orxtr2 run --worktree best_effort "allow in-place fallback when worktree setup fails"
-./orxtr2 show status
-./orxtr2 show status --json
-./orxtr2 show detail
-./orxtr2 show trace --json
-./orxtr2 show lessons
-./orxtr2 show config
-./orxtr2 show router --json
-./orxtr2 show health --json
-./orxtr2 show phase review
+orxtr2 init
+orxtr2 doctor
+orxtr2 run "request text"
+orxtr2 show status
+orxtr2 version
 ```
 
-Notes:
+Machine-readable health and status:
 
-- `doctor` reports workspace roots, config source, provider health, phase resolution, worktree status, backup status, and acceptance commands.
-- `show status` is intended to be polled while `run` is active.
-- `show phase <name>` prints the latest artifact path for that phase.
-- `run --provider <name>` rewrites agent-phase provider selection to a compatible profile for that provider.
-- `run --worktree auto` is fail-closed: if `orxtr2` cannot secure an isolated managed worktree, the run stops instead of mutating the source repo in place.
-- When worktree mode is enabled, the source tree must be clean before the run starts. Tracked, staged, and untracked user changes abort the run.
-- `run --worktree best_effort` is the only mode that permits an in-place fallback after worktree setup or prerequisite checks fail.
+```bash
+orxtr2 doctor --json
+orxtr2 show status --json
+orxtr2 show router --json
+orxtr2 show trace --json
+orxtr2 show health --json
+```
 
-## Config
+Run options:
 
-Workspace-owned config lives in `.orxtr2/config.json`. Check it in when the workspace should share the same phase catalog, provider policy, worktree policy, and acceptance commands.
+```bash
+orxtr2 run -f request.md
+orxtr2 run --provider codex "force all agent phases onto codex"
+orxtr2 run --worktree off "run directly in the source checkout"
+orxtr2 run --worktree best_effort "try a worktree, but fall back in place"
+orxtr2 run --input-context previous.json "continue with prior context"
+orxtr2 run --output-context next.json "write context for a later run"
+```
 
-If you want a checked-in template without making it active, keep `.orxtr2/config.sample.json` in the repo. When `config.json` is absent, `doctor` reports the sample file as the current config source.
+Show options:
 
-Runtime-generated state is limited to:
+```bash
+orxtr2 show status
+orxtr2 show detail
+orxtr2 show trace
+orxtr2 show lessons
+orxtr2 show config
+orxtr2 show router
+orxtr2 show health
+orxtr2 show phase plan
+orxtr2 show phase implement
+orxtr2 show phase review
+```
 
-- `.orxtr2/current` (symlink to the latest run under `runs/`)
-- `.orxtr2/runs/`
-- `.orxtr2/current.legacy/` during one-time migration from the legacy layout
-- `.orxtr2/run.lock`
-- the managed worktree root outside the repo when worktrees are enabled
+Exit codes from `run`:
 
-Each workspace allows one active `orxtr2 run` at a time. Use a separate clone if you need parallel runs.
+| Code | Meaning |
+| --- | --- |
+| `0` | The task completed with `task_state=done`. Check the quality gate before trusting it fully. |
+| `1` | Unknown or failed state. |
+| `2` | The run ended with `needs_input`. |
+| `3` | The run ended with `blocked`. |
+| `4` | The run hit a retryable runtime error. |
 
-## Runtime Layout
+## Reading A Run
+
+Start with:
+
+```bash
+orxtr2 show status
+```
+
+Important fields:
+
+- `state`: whether the run is `running`, `interrupted`, or `finished`.
+- `task_state`: the model-facing result, usually `done`, `blocked`, or
+  `needs_input`.
+- `quality`: the deterministic quality gate.
+- `phase`: current or final phase progress.
+- `summary`: the latest run summary.
+- `trace`: path to the event log.
+
+The quality gate is deliberately stricter than `task_state`.
+
+| Quality | Meaning |
+| --- | --- |
+| `done_verified` | Done criteria existed, acceptance passed, and no quality risks remained. |
+| `done_unverified` | The run completed, but evidence or acceptance coverage was weak. |
+| `done_with_risks` | The run completed with risks, open items, low confidence, or runtime fallbacks. |
+| `not_done` | The run did not reach a completed outcome. |
+
+Plain `orxtr2 run` output also prints `quality gate:` warnings when a completion
+is weak or risky, so the CLI does not silently present every `done` as equally
+trustworthy.
+
+Useful follow-up commands:
+
+```bash
+orxtr2 show phase plan
+orxtr2 show phase check
+orxtr2 show phase review
+orxtr2 show trace
+orxtr2 show health
+```
+
+`show phase <name>` prints the latest artifact directory for that phase. Open the
+files in that directory when you want the prompt, structured model output, and
+human-readable phase artifact.
+
+## Runtime Artifacts
+
+A typical run writes:
 
 ```text
 .orxtr2/
   config.json
   config.sample.json
+  current -> runs/run-20260425T120000-abcd
   runs/
-    run-20260408T143022-a3f1/
+    run-20260425T120000-abcd/
       request.md
       detail.json
       status.json
@@ -160,126 +297,327 @@ Each workspace allows one active `orxtr2 run` at a time. Use a separate clone if
           prompt.md
           result.json
           inspect.md
-        ...
-        NN-acceptance/
+        05-review/
           prompt.md
           result.json
-          acceptance.md
+          review.md
+        ...
       router/
         01.json
         latest.json
-  current -> runs/run-20260408T143022-a3f1
-  current.legacy/
+  run.lock
 ```
 
-Each run gets its own immutable artifact directory under `runs/`. `current` is a symlink to the latest run, so `show status`, `show router`, and `show phase` continue to read through `.orxtr2/current/...` even though artifacts are retained by run ID.
+`current` points at the latest run. Older run directories are kept so you can
+inspect what happened after the fact.
 
-When worktree mode is enabled, the managed worktree path is also run-scoped by default. The source repo remains the canonical store for `.orxtr2/runs/`, and the managed worktree gets a thin `.orxtr2/` mirror with symlinks for `config.json`, `config.sample.json`, `runs`, `current`, and `run.lock`. From the managed worktree, `.orxtr2/current` is intentionally a two-hop symlink that resolves through the source repo's `current` symlink so it always follows the latest activated run, and `.orxtr2/run.lock` keeps managed-worktree runs in the same lock domain as the source repo.
+Key files:
 
-If an older workspace still has `.orxtr2/current/` as a real directory, the next successful run migrates it to `.orxtr2/current.legacy/` before creating the `current` symlink.
+- `request.md`: raw request text.
+- `detail.json`: normalized goal, tasks, constraints, and done criteria.
+- `status.json`: current run status.
+- `trace.jsonl`: compact event log for phase starts, completions, router
+  decisions, prompt sizes, and quality-gate outcomes.
+- `lessons.md`: deterministic notes for next-run hints, risks, open items, and
+  recurring issues.
+- `context/handoff.md`: compact bridge from one phase to the next.
+- `phases/*/prompt.md`: exact prompt sent to the provider.
+- `phases/*/result.json`: structured phase result.
+- `phases/*/<phase>.md`: human-readable phase artifact.
 
-Managed worktrees are retained after a run for inspection, then cleaned up best-effort at the start of the next run. When worktree mode is `auto`, `orxtr2` fails the run if it cannot prepare the managed worktree, cannot verify source-tree cleanliness, or finds a dirty source tree. Only `--worktree best_effort` permits an in-place fallback, and the fallback reason is recorded in `.orxtr2/current/worktree.json`.
+Runtime artifacts under `.orxtr2/runs/` use private permissions by default:
+directories are `0700`, and files are `0600`. Exported run-context files use the
+same private defaults because prompts, requests, traces, and handoffs can contain
+sensitive workspace context.
 
-If `worktree.root` is explicitly configured, that fixed path is used as-is and run-scoped path isolation is disabled for that workspace. In that mode, stale cleanup still depends on the previous run being removed successfully before the next `git worktree add`.
+## Worktree Modes
 
-If an agent phase fails before returning structured output, `orxtr2` writes `.orxtr2/current/phases/<nn>-<phase>/diagnostic.json` with provider/model/effort and any available structured diagnostic details from the provider error.
+By default, `orxtr2` tries to run in an isolated managed git worktree.
 
-For `check`, `inspect`, `review`, and `fix`, each phase `result.json` may also contain structured verification data such as `verified_criteria`, `issues`, and `addressed_issues`. These are internal runtime artifacts; the documented CLI JSON surfaces remain unchanged.
+```bash
+orxtr2 run --worktree auto "make the change"
+```
 
-## Request Handling And Observability
+`auto` is fail-closed:
 
-Request normalization accepts either structured Markdown sections or plain-text labels such as:
+- The source checkout must be clean before the run starts.
+- Tracked, staged, and untracked changes stop the run.
+- If the managed worktree cannot be prepared, the run stops instead of mutating
+  the source checkout.
 
-- `Goal:`
-- `Tasks:`
-- `Done when:`
-- `Constraints:`
-- `Forbidden actions:`
-- `Allowed assumptions:`
-- Japanese labels such as `目的:`, `やること:`, `終わり:`, `禁止:`, `前提:`, and `メモ:`
+Use `off` when you explicitly want to run in place:
 
-When the request is too fuzzy for the local parser, `orxtr2` asks the compiler model to normalize it. If that compiler pass is unavailable, the run still continues with the raw request as the goal, a conservative default task, and a note in `detail.json` explaining the fallback.
+```bash
+orxtr2 run --worktree off "make the change here"
+```
 
-Stable JSON surfaces:
+Use `best_effort` when you prefer isolation but can accept an in-place fallback:
 
-- `doctor --json` always includes `version`, `config_source`, `current_run`, `worktree`, `backup`, and `acceptance`
-- `show status --json` always includes `version`, `config_source`, `current_run`, `worktree`, and `backup`
-- `show router --json` always includes `version`, `path`, and `router.present`, plus routing details when a decision exists
-- `current_run.run_state` may be `running`, `interrupted`, or `finished`
+```bash
+orxtr2 run --worktree best_effort "try to finish even if worktree setup fails"
+```
 
-Finished runs also include a deterministic quality gate under `current_run.quality`. `task_state=done` remains the compatibility signal, while `quality.completion` explains how strong that completion is:
+When worktree mode is enabled, `.orxtr2/runs/` remains anchored in the source
+repo. The managed worktree receives a thin `.orxtr2/` mirror with symlinks back
+to the source store, so `show status` and `show phase` continue to read the same
+canonical run artifacts.
 
-- `done_verified`: done_when criteria were present, acceptance commands passed, and no quality risks remained
-- `done_unverified`: the run completed, but completion evidence was weak or acceptance coverage was missing
-- `done_with_risks`: the run completed with open items, risks, low handoff confidence, or runtime fallbacks
-- `not_done`: the run ended before a completed outcome
+Managed worktrees are retained after a run for inspection and cleaned up
+best-effort at the start of the next run.
 
-Non-verified completions are also surfaced as `quality gate:` warnings so plain `orxtr2 run` output does not hide weak evidence.
+## Configuration
 
-Each run also writes `.orxtr2/current/trace.jsonl`, a compact event log for run start, prompt preparation, phase start/completion, router decisions, and quality-gate outcomes. Phase prompt byte sizes are recorded there; prompts above the soft budget become `prompt budget:` warnings. Trace write failures are warnings only; they do not block the main run.
+Workspace config lives at:
 
-Runtime artifacts under `.orxtr2/runs/` are written with private permissions by default (`0700` directories and `0600` files) because prompts, raw requests, traces, and handoffs may contain sensitive workspace context. Exported run-context files use the same private defaults.
+```text
+.orxtr2/config.json
+```
 
-Finished runs also write `.orxtr2/current/lessons.md`, a compact deterministic note that carries forward quality reasons, open items, risks, runtime warnings, and next-run hints. `orxtr2 show health` validates the current run's status, detail, phase catalog, router decision, handoff, trace, and lessons artifacts.
+Create it with:
 
-Repo-local context can be provided through `.orxtr2/profile.md` and `AGENTS.md`. Both are added to phase prompts with truncation so workspace-specific conventions can guide the run without turning old artifacts into an unbounded context chain.
+```bash
+orxtr2 init
+```
 
-Each phase records a lightweight capability policy (`write_files`, `network`, and optional command allowlist) in config and phase prompts. The current implementation is advisory and auditable rather than a hard sandbox.
+Overwrite an existing config intentionally:
 
-Acceptance commands are executed from workspace config through the local shell, so treat `.orxtr2/config.json` as trusted project configuration and review it before running untrusted workspaces.
+```bash
+orxtr2 init -f
+```
 
-After each completed phase, `orxtr2` asks the router model to compile an AI handoff under `.orxtr2/current/context/handoff.md`. The handoff translates the raw phase result, generated artifacts, and working-tree evidence into a concise bridge for the next phase: completed work, evidence, changed files, open items, risks, confidence, and the next phase's focus. If handoff generation fails, `orxtr2` falls back to a deterministic handoff so the run can keep moving.
+If you want a checked-in fallback template, use:
 
-Non-plan phases read that handoff first, then use prior artifacts and structured results as evidence. To keep prompts compact, raw request text is kept for planning but omitted from later phases when a structured goal/tasks/done_when summary exists, handoff Goal sections are not repeated inside phase prompts, and AI handoff/router prompts summarize generated artifact bodies by filename and size instead of embedding full content. The latest `plan.md` still stays available to every downstream phase. Inspect and review phases may also receive narrowly scoped structured context, such as prior verification criteria or review issues, when it is needed for validation or fixing.
+```text
+.orxtr2/config.sample.json
+```
 
-Inspect/review context includes unstaged diffs, staged diffs, and untracked-file summaries so router and verification phases see the same working-tree reality.
+When `config.json` is absent and `config.sample.json` exists, `orxtr2` uses the
+sample as the workspace config. When both files are absent, it uses the built-in
+default config.
 
-## Acceptance Defaults
+Minimal shape. Missing phases are filled from the built-in defaults:
 
-For Go workspaces, the default acceptance heuristic is:
+```json
+{
+  "version": 1,
+  "default_provider": "codex",
+  "compiler": {"provider": "codex", "model": "gpt-5.4", "effort": "high"},
+  "router": {"provider": "codex", "model": "gpt-5.4", "effort": "high"},
+  "worktree": {"enabled": true, "branch_prefix": "orxtr2/"},
+  "acceptance": {"commands": ["go test ./..."]},
+  "phases": []
+}
+```
 
-- always add `go test ./...`
-- run `go build` with a temporary output directory so acceptance does not dirty the workspace
+In normal use, let `orxtr2 init` write the full phase catalog and edit from
+there.
+
+Common customizations:
+
+- Change `acceptance.commands` to match your project.
+- Change phase models or efforts.
+- Add `timeout_seconds` to phases that should not run indefinitely.
+- Set `worktree.enabled` to `false` if this workspace should always run in
+  place.
+- Add `.orxtr2/profile.md` for workspace-specific guidance.
+- Add `AGENTS.md` for repo conventions already used by other agents.
+
+`profile.md` and `AGENTS.md` are included in prompts with truncation so local
+guidance helps without letting old context grow unbounded.
+
+## Default Providers
+
+Default phase policy:
+
+| Phase | Kind | Default | Fallback |
+| --- | --- | --- | --- |
+| `plan` | agent / inspect | `claude claude-opus-4-6 high` | `codex gpt-5.4 high` |
+| `implement` | agent / mutate | `codex gpt-5.4 medium` | none |
+| `check` | agent / inspect | `codex gpt-5.4-mini medium` | none |
+| `inspect` | agent / mutate | `codex gpt-5.4-mini medium` | none |
+| `review` | agent / inspect | `claude claude-opus-4-6 high` | `codex gpt-5.4 high` |
+| `fix` | agent / mutate | `codex gpt-5.4 medium` | none |
+| `inspect2` | agent / mutate | `codex gpt-5.4-mini medium` | none |
+| `acceptance` | command | configured shell commands | none |
+
+Force all agent phases onto one provider for a run:
+
+```bash
+orxtr2 run --provider codex "do the task using Codex only"
+```
+
+`doctor` shows provider health and which provider each phase will use:
+
+```bash
+orxtr2 doctor
+```
+
+## Acceptance Checks
+
+Acceptance commands are local shell commands from `.orxtr2/config.json`.
+
+For Go workspaces, the default heuristic is:
+
+- run `go test ./...`
+- run `go build` with a temporary output directory so acceptance does not dirty
+  the workspace
 - prefer `./cmd/orxtr2` when `cmd/orxtr2` exists
 - otherwise prefer the only `cmd/*` target when there is exactly one
 - otherwise fall back to `./...`
 
-`doctor` prints the heuristic reason so the default is auditable before the first run.
+`doctor` prints the detected acceptance commands and the heuristic reason.
 
-## Verification
+Because acceptance commands run through the local shell, treat `.orxtr2/config.json`
+as trusted project configuration. Review it before running `orxtr2` in an
+untrusted workspace.
 
-Normal local verification:
+## Security And Trust Boundaries
+
+`orxtr2` is designed for local, inspectable automation. It is not a hard sandbox.
+
+What it does:
+
+- Runs one active job per workspace using `.orxtr2/run.lock`.
+- Keeps run artifacts private by default.
+- Uses fixed provider command invocations rather than shell-building provider
+  commands.
+- Validates generated artifact names before writing phase artifacts.
+- Records phase prompts, results, handoffs, traces, and diagnostics for audit.
+- Makes phase capability policy visible in config and prompts.
+
+What it does not do:
+
+- It does not enforce phase capability policy as an OS sandbox.
+- It does not make untrusted acceptance commands safe.
+- It does not guarantee generated code is correct just because `task_state` is
+  `done`.
+
+Practical guidance:
+
+- Run `orxtr2 doctor` before the first run in a workspace.
+- Prefer `--worktree auto` for real work.
+- Read `show status` and the quality gate before trusting a result.
+- Review `.orxtr2/config.json` before running tasks in an unfamiliar repo.
+- Keep secrets out of requests when possible, even though runtime artifacts are
+  private by default.
+
+## Troubleshooting
+
+Provider is unavailable:
 
 ```bash
-make build
-make test
-make deps
+orxtr2 doctor
+```
+
+Look for `provider[...]` lines and the suggested next action. If Claude is not
+available, default `plan` and `review` phases can fall back to Codex.
+
+Run stopped because the source tree is dirty:
+
+```bash
+git status --short
+```
+
+Commit, stash, or remove unrelated changes, then rerun. If you intentionally
+want to run in place, use `--worktree off`.
+
+Run failed before returning structured output:
+
+```bash
+orxtr2 show status
+orxtr2 show trace
+orxtr2 show health
+```
+
+Provider failures may also write:
+
+```text
+.orxtr2/current/phases/<nn>-<phase>/diagnostic.json
+```
+
+Quality says `done_unverified`:
+
+- Check whether `acceptance.commands` are empty or too weak.
+- Inspect `orxtr2 show phase check` and `orxtr2 show phase review`.
+- Add clearer `Done when` criteria to the next request.
+
+Router output looks surprising:
+
+```bash
+orxtr2 show router --json
+orxtr2 show trace --json
+```
+
+`show router` explains the latest decision. `trace` shows the phase sequence and
+whether deterministic policy or model routing was used.
+
+Config is invalid:
+
+```bash
+orxtr2 doctor --json
+```
+
+The JSON output includes the config source and a compact diagnostic.
+
+## Development
+
+Run the same verification sequence that GitHub CI uses:
+
+```bash
 make ci
 ```
 
-Install the shared pre-push hook locally:
+`make ci` runs lint, build, tests, module-file cleanliness checks, and a release
+archive smoke build. Individual checks are still available when you want a
+smaller loop:
+
+```bash
+make lint
+make build
+make test
+make deps
+make release-smoke
+```
+
+Install the shared git hooks:
 
 ```bash
 make hooks
 ```
 
-Optional real Codex smoke path:
+The hooks run `make ci` on commit and push so local commits exercise the same
+pipeline as GitHub. For an intentional emergency bypass, set
+`ORXTR2_SKIP_HOOKS=1` for that one command.
+
+Install or update local CI tools:
+
+```bash
+make tools
+```
+
+Optional real Codex smoke test:
 
 ```bash
 ORXTR2_E2E_CODEX=1 go test ./internal/app -run TestE2ECodexMiniFlow -count=1
 ```
 
-That smoke test is opt-in, requires working Codex credentials, runs with `--worktree off` in a temp repo, and verifies the final task state, router output, file mutation, acceptance scope, inspect artifact generation, inspect prompt context injection, clean-review `inspect2` skipping, and JSON status/router surfaces.
-
-Additional live CLI smoke checks that were exercised during the worktree hardening changes:
-
-- `run --worktree auto` from a clean source repo completes in managed-worktree mode and keeps `.orxtr2/current` anchored to the source repo.
-- rerunning `orxtr2 run` from a retained managed worktree still writes to the source repo's canonical store, and the next managed worktree is created as a sibling instead of nesting under the retained worktree.
-- `run --worktree auto` hard-fails on dirty source trees, including staged and untracked changes.
-- `run --worktree best_effort` falls back to `in_place` when `git worktree add` fails, records the fallback reason in `.orxtr2/current/worktree.json`, and still completes acceptance in the source repo execution root.
-- Claude structured-output recovery was exercised against mixed verbose output and large single-line payloads so preflight and phase execution share the same parsing assumptions.
+That smoke test requires working Codex credentials and runs in a temporary repo.
+It verifies the final task state, router output, file mutation, acceptance
+scope, inspect artifact generation, inspect prompt context injection,
+clean-review `inspect2` skipping, and JSON status/router surfaces.
 
 ## Release
+
+Version and release metadata are managed through `VERSION`, `CHANGELOG.md`, and
+build-time metadata embedded by `scripts/build.sh`.
+
+Check release readiness locally:
+
+```bash
+make release-check
+orxtr2 version
+orxtr2 version --json
+```
 
 Tag-based GitHub releases are automated:
 
@@ -287,11 +625,22 @@ Tag-based GitHub releases are automated:
 ./scripts/release.sh v0.1.0
 ```
 
-The script verifies the tree is clean, runs `make ci`, creates the tag, and pushes it. The GitHub release workflow then builds archives for `darwin` and `linux` on `amd64` and `arm64`, generates checksums, and publishes the release.
+The script checks that the tree is clean, verifies the tag against `VERSION` and
+`CHANGELOG.md`, runs `make ci`, creates the tag, and pushes it. The GitHub
+release workflow rebuilds and tests from the tag, builds archives for `darwin`
+and `linux` on `amd64` and `arm64`, generates checksums, and publishes the
+release.
 
-## Constraints
+## Current Scope
+
+`orxtr2` deliberately keeps the product surface narrow:
 
 - no global config
-- no mission history or resume flow
-- no approval, promote, list, or report commands
-- worktree metadata stays under `.orxtr2/current/`; the managed worktree itself is created outside the repo when possible
+- no mission history database
+- no long-term resume manager
+- no approval, promote, list, or report command family
+- one active run per workspace
+
+Those constraints keep the runtime easy to inspect. The intended workflow is:
+make one request, let the phases run, inspect the artifacts, then decide whether
+to keep iterating, commit the result, or discard it.

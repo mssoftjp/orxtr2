@@ -782,8 +782,39 @@ func TestPrintHelpersAndExitCode(t *testing.T) {
 			t.Fatalf("exitCode(%q) = %d, want %d", state, got, want)
 		}
 	}
-	if usage() != "usage: orxtr2 <init|doctor|run|show>" {
+	if usage() != "usage: orxtr2 <init|doctor|run|show|version>" {
 		t.Fatalf("usage = %q", usage())
+	}
+}
+
+func TestVersionCommand(t *testing.T) {
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+	if code := Run(context.Background(), []string{"version"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("version code = %d stderr=%s", code, stderr.String())
+	}
+	out := stdout.String()
+	for _, want := range []string{"orxtr2 ", "commit:", "date:"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("version output missing %q:\n%s", want, out)
+		}
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run(context.Background(), []string{"version", "--json"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("version --json code = %d stderr=%s", code, stderr.String())
+	}
+	var info struct {
+		Version string `json:"version"`
+		Commit  string `json:"commit"`
+		Date    string `json:"date"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &info); err != nil {
+		t.Fatalf("Unmarshal(version): %v\n%s", err, stdout.String())
+	}
+	if info.Version == "" || info.Commit == "" || info.Date == "" {
+		t.Fatalf("version info has empty field: %+v", info)
 	}
 }
 

@@ -19,6 +19,7 @@ import (
 	"github.com/mssoftjp/orxtr2/internal/provider"
 	"github.com/mssoftjp/orxtr2/internal/router"
 	"github.com/mssoftjp/orxtr2/internal/runctx"
+	buildversion "github.com/mssoftjp/orxtr2/internal/version"
 	"github.com/mssoftjp/orxtr2/internal/workspace"
 )
 
@@ -48,10 +49,29 @@ func (a App) Run(ctx context.Context, args []string, stdout, stderr io.Writer) i
 		return a.runRun(ctx, args[1:], stdout, stderr)
 	case "show":
 		return a.runShow(args[1:], stdout, stderr)
+	case "version":
+		return a.runVersion(args[1:], stdout, stderr)
 	default:
 		writeln(stderr, usage())
 		return 1
 	}
+}
+
+func (a App) runVersion(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("version", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	jsonOut := fs.Bool("json", false, "emit machine-readable JSON")
+	if err := fs.Parse(args); err != nil {
+		return 1
+	}
+	info := buildversion.Current()
+	if *jsonOut {
+		return writeJSON(stdout, stderr, info)
+	}
+	writef(stdout, "orxtr2 %s\n", info.Version)
+	writef(stdout, "commit: %s\n", info.Commit)
+	writef(stdout, "date: %s\n", info.Date)
+	return 0
 }
 
 func (a App) runInit(args []string, stdout, stderr io.Writer) int {
@@ -551,7 +571,7 @@ func printCurrentFile(stdout, stderr io.Writer, path string, missingMessage stri
 }
 
 func usage() string {
-	return "usage: orxtr2 <init|doctor|run|show>"
+	return "usage: orxtr2 <init|doctor|run|show|version>"
 }
 
 func exitCode(taskState string) int {
