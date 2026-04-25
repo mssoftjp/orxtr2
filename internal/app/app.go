@@ -795,9 +795,20 @@ func (a App) providerStatuses(ctx context.Context, cfg config.Config, phases []c
 		err := a.Broker.Check(ctx, name)
 		status := provider.StatusFromError(err)
 		status.Provider = name
+		status.Detail = compactDiagnosticDetail(status.Detail)
 		statuses = append(statuses, status)
 	}
 	return statuses
+}
+
+const maxDoctorDiagnosticDetailBytes = 1200
+
+func compactDiagnosticDetail(detail string) string {
+	detail = strings.TrimSpace(detail)
+	if len(detail) <= maxDoctorDiagnosticDetailBytes {
+		return detail
+	}
+	return detail[:maxDoctorDiagnosticDetailBytes] + "\n...(diagnostic detail truncated)"
 }
 
 func (a App) phaseProviderViews(phases []config.PhaseConfig, statuses map[string]provider.Status) []phaseProviderView {
@@ -821,7 +832,7 @@ func (a App) phaseProviderViews(phases []config.PhaseConfig, statuses map[string
 			view.SelectedProvider = phaseCfg.Provider
 			view.Resolution = "preferred_ready"
 		} else if phaseCfg.Fallback != nil {
-			view.DiagnosticSummary = provider.HumanStatus(primaryStatus)
+			view.DiagnosticSummary = providerReferenceSummary(primaryStatus)
 			fallbackStatus := statuses[phaseCfg.Fallback.Provider]
 			if fallbackStatus.OK {
 				view.SelectedProvider = phaseCfg.Fallback.Provider
@@ -830,19 +841,31 @@ func (a App) phaseProviderViews(phases []config.PhaseConfig, statuses map[string
 				view.SelectedProvider = phaseCfg.Provider
 				view.Resolution = "unavailable"
 				if view.DiagnosticSummary == "" {
-					view.DiagnosticSummary = provider.HumanStatus(fallbackStatus)
+					view.DiagnosticSummary = providerReferenceSummary(fallbackStatus)
 				} else {
-					view.DiagnosticSummary += "; fallback " + phaseCfg.Fallback.Provider + ": " + provider.HumanStatus(fallbackStatus)
+					view.DiagnosticSummary += "; fallback " + phaseCfg.Fallback.Provider + ": " + providerReferenceSummary(fallbackStatus)
 				}
 			}
 		} else {
 			view.SelectedProvider = phaseCfg.Provider
 			view.Resolution = "unavailable"
-			view.DiagnosticSummary = provider.HumanStatus(primaryStatus)
+			view.DiagnosticSummary = providerReferenceSummary(primaryStatus)
 		}
 		views = append(views, view)
 	}
 	return views
+}
+
+func providerReferenceSummary(status provider.Status) string {
+	if status.OK {
+		return "ready"
+	}
+	providerName := firstOrNone(status.Provider)
+	summary := strings.TrimSpace(status.Summary)
+	if summary == "" {
+		summary = provider.HumanStatus(status)
+	}
+	return fmt.Sprintf("%s: %s; see provider_health[%s]", providerName, summary, providerName)
 }
 
 func sourceLabel(kind string) string {

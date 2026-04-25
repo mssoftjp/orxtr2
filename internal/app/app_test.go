@@ -515,6 +515,46 @@ func TestDoctorJSONIncludesProviderHealthAndConfigSource(t *testing.T) {
 	}
 }
 
+func TestDoctorCompactsLongProviderDiagnostics(t *testing.T) {
+	root := t.TempDir()
+	oldwd, _ := os.Getwd()
+	t.Cleanup(func() { _ = os.Chdir(oldwd) })
+	if err := os.Chdir(root); err != nil {
+		t.Fatalf("Chdir: %v", err)
+	}
+	longDetail := strings.Repeat("sandbox denied\n", 200)
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+	code := App{Broker: brokerStub{checkErr: map[string]error{"codex": errors.New(longDetail), "claude": errors.New(longDetail)}}}.runDoctor(context.Background(), []string{"--json"}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("doctor exit = %d stderr=%s", code, stderr.String())
+	}
+	var report struct {
+		ProviderHealth []struct {
+			Detail string `json:"detail"`
+		} `json:"provider_health"`
+		PhaseProviders []struct {
+			DiagnosticSummary string `json:"diagnostic_summary"`
+		} `json:"phase_providers"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+		t.Fatalf("Unmarshal: %v\n%s", err, stdout.String())
+	}
+	maxWithMarker := maxDoctorDiagnosticDetailBytes + len("\n...(diagnostic detail truncated)")
+	if len(report.ProviderHealth) == 0 || len(report.ProviderHealth[0].Detail) > maxWithMarker {
+		t.Fatalf("provider detail was not compacted: %d bytes", len(report.ProviderHealth[0].Detail))
+	}
+	if !strings.Contains(report.ProviderHealth[0].Detail, "diagnostic detail truncated") {
+		t.Fatalf("provider detail missing truncation marker: %q", report.ProviderHealth[0].Detail)
+	}
+	if len(report.PhaseProviders) == 0 || len(report.PhaseProviders[0].DiagnosticSummary) > 160 {
+		t.Fatalf("phase diagnostic summary too long: %d bytes", len(report.PhaseProviders[0].DiagnosticSummary))
+	}
+	if !strings.Contains(report.PhaseProviders[0].DiagnosticSummary, "see provider_health[") {
+		t.Fatalf("phase diagnostic summary should point to provider health: %q", report.PhaseProviders[0].DiagnosticSummary)
+	}
+}
+
 func TestShowStatusJSONUsesStableSchemaWithoutCurrentRun(t *testing.T) {
 	root := t.TempDir()
 	oldwd, _ := os.Getwd()
