@@ -8,6 +8,11 @@ import (
 	"path/filepath"
 )
 
+const (
+	privateDirMode  os.FileMode = 0o700
+	privateFileMode os.FileMode = 0o600
+)
+
 type Context struct {
 	Version   int            `json:"version"`
 	Kind      string         `json:"kind"`
@@ -87,10 +92,16 @@ func Save(path string, ctx Context) error {
 		return err
 	}
 	data = append(data, '\n')
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), privateDirMode); err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, 0o644)
+	if err := os.Chmod(filepath.Dir(path), privateDirMode); err != nil {
+		return err
+	}
+	if err := os.WriteFile(path, data, privateFileMode); err != nil {
+		return err
+	}
+	return os.Chmod(path, privateFileMode)
 }
 
 func Load(path string) (Context, error) {

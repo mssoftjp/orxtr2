@@ -14,7 +14,7 @@ type advisoryRunLock struct {
 }
 
 func acquireWorkspaceRunLock(path string) (workspaceRunLock, error) {
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, err
 	}

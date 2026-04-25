@@ -9,6 +9,11 @@ import (
 	"strings"
 )
 
+const (
+	RuntimeDirMode  os.FileMode = 0o700
+	RuntimeFileMode os.FileMode = 0o600
+)
+
 type BackupState struct {
 	Exists            bool   `json:"exists"`
 	Path              string `json:"path"`
@@ -99,7 +104,10 @@ func canonicalPath(path string) string {
 
 func (l Layout) EnsureStore() error {
 	for _, dir := range []string{l.StoreRoot, l.RunsRoot} {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
+		if err := os.MkdirAll(dir, RuntimeDirMode); err != nil {
+			return err
+		}
+		if err := os.Chmod(dir, RuntimeDirMode); err != nil {
 			return err
 		}
 	}
@@ -111,7 +119,10 @@ func (l Layout) EnsureRunDirs() error {
 		return err
 	}
 	for _, dir := range []string{l.CurrentRoot, l.ContextDir, l.PhasesDir, l.RouterDir} {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
+		if err := os.MkdirAll(dir, RuntimeDirMode); err != nil {
+			return err
+		}
+		if err := os.Chmod(dir, RuntimeDirMode); err != nil {
 			return err
 		}
 	}
@@ -248,8 +259,14 @@ func (l Layout) WriteJSON(path string, value any) error {
 		return err
 	}
 	data = append(data, '\n')
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), RuntimeDirMode); err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, 0o644)
+	if err := os.Chmod(filepath.Dir(path), RuntimeDirMode); err != nil {
+		return err
+	}
+	if err := os.WriteFile(path, data, RuntimeFileMode); err != nil {
+		return err
+	}
+	return os.Chmod(path, RuntimeFileMode)
 }

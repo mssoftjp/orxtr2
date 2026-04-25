@@ -170,6 +170,16 @@ func TestRuntimeRunWritesCurrentLayout(t *testing.T) {
 			t.Fatalf("missing %s: %v", path, err)
 		}
 	}
+	for _, path := range []string{
+		filepath.Join(root, ".orxtr2", "current", "request.md"),
+		filepath.Join(root, ".orxtr2", "current", "detail.json"),
+		filepath.Join(root, ".orxtr2", "current", "trace.jsonl"),
+		filepath.Join(root, ".orxtr2", "current", "phases", "01-plan", "prompt.md"),
+		filepath.Join(root, ".orxtr2", "current", "phases", "01-plan", "plan.md"),
+		filepath.Join(root, ".orxtr2", "current", "context", "handoff.md"),
+	} {
+		assertFileMode(t, path, layout.RuntimeFileMode)
+	}
 	traceBody, err := os.ReadFile(filepath.Join(root, ".orxtr2", "current", "trace.jsonl"))
 	if err != nil {
 		t.Fatalf("ReadFile(trace): %v", err)
@@ -2293,6 +2303,17 @@ func writeFile(t *testing.T, path, body string) {
 	t.Helper()
 	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
 		t.Fatalf("WriteFile %s: %v", path, err)
+	}
+}
+
+func assertFileMode(t *testing.T, path string, want os.FileMode) {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("Stat(%s): %v", path, err)
+	}
+	if got := info.Mode().Perm(); got != want {
+		t.Fatalf("mode(%s) = %v, want %v", path, got, want)
 	}
 }
 

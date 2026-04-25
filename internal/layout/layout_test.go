@@ -22,6 +22,9 @@ func TestNewRunAndActivateRun(t *testing.T) {
 	if err := l.EnsureRunDirs(); err != nil {
 		t.Fatalf("EnsureRunDirs: %v", err)
 	}
+	for _, dir := range []string{l.StoreRoot, l.RunsRoot, l.CurrentRoot, l.ContextDir, l.PhasesDir, l.RouterDir} {
+		assertMode(t, dir, RuntimeDirMode)
+	}
 	if err := os.WriteFile(filepath.Join(l.CurrentRoot, "status.json"), []byte("new"), 0o644); err != nil {
 		t.Fatalf("WriteFile(status): %v", err)
 	}
@@ -42,6 +45,16 @@ func TestNewRunAndActivateRun(t *testing.T) {
 	if target != filepath.Join("runs", "run-20260408T143022-a3f1") {
 		t.Fatalf("current target = %q", target)
 	}
+}
+
+func TestWriteJSONUsesPrivateRuntimePermissions(t *testing.T) {
+	root := t.TempDir()
+	l := NewRun(root, "20260408T143022-a3f1")
+	if err := l.WriteJSON(l.StatusPath, map[string]string{"status": "ok"}); err != nil {
+		t.Fatalf("WriteJSON: %v", err)
+	}
+	assertMode(t, filepath.Dir(l.StatusPath), RuntimeDirMode)
+	assertMode(t, l.StatusPath, RuntimeFileMode)
 }
 
 func TestNewResolvesCurrentSymlink(t *testing.T) {
@@ -159,4 +172,15 @@ func containsAll(value string, parts ...string) bool {
 		}
 	}
 	return true
+}
+
+func assertMode(t *testing.T, path string, want os.FileMode) {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("Stat(%s): %v", path, err)
+	}
+	if got := info.Mode().Perm(); got != want {
+		t.Fatalf("mode(%s) = %v, want %v", path, got, want)
+	}
 }

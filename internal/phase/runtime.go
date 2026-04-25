@@ -219,7 +219,7 @@ func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) 
 	if err := runLayout.EnsureRunDirs(); err != nil {
 		return FinalResult{}, err
 	}
-	if err := os.WriteFile(runLayout.RequestPath, []byte(strings.TrimSpace(opts.Request)+"\n"), 0o644); err != nil {
+	if err := writeRuntimeFile(runLayout.RequestPath, []byte(strings.TrimSpace(opts.Request)+"\n")); err != nil {
 		return FinalResult{}, err
 	}
 	if err := runLayout.WriteJSON(runLayout.WorktreePath, wt); err != nil {
@@ -319,7 +319,10 @@ func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) 
 			return FinalResult{}, err
 		}
 		phaseDir := activeLayout.PhaseDir(step, phaseCfg.Name)
-		if err := os.MkdirAll(phaseDir, 0o755); err != nil {
+		if err := os.MkdirAll(phaseDir, layout.RuntimeDirMode); err != nil {
+			return FinalResult{}, r.failRun(activeLayout, &status, "retryable_error", err)
+		}
+		if err := os.Chmod(phaseDir, layout.RuntimeDirMode); err != nil {
 			return FinalResult{}, r.failRun(activeLayout, &status, "retryable_error", err)
 		}
 		workingTreeSummary := ""
@@ -332,7 +335,7 @@ func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) 
 		}
 		prompt := buildPhasePrompt(detail, phaseCfg, status, activeLayout, workingTreeSummary, execution.EnvironmentContext, latestReview)
 		promptPath := filepath.Join(phaseDir, "prompt.md")
-		if err := os.WriteFile(promptPath, []byte(prompt), 0o644); err != nil {
+		if err := writeRuntimeFile(promptPath, []byte(prompt)); err != nil {
 			return FinalResult{}, r.failRun(activeLayout, &status, "retryable_error", err)
 		}
 		r.recordPromptMetrics(activeLayout, &status, phaseCfg.Name, promptPath, prompt)
@@ -394,7 +397,7 @@ func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) 
 		if handoffErr != nil {
 			status.Warnings = append(status.Warnings, fmt.Sprintf("ai handoff fallback after %s: %v", phaseCfg.Name, handoffErr))
 		}
-		if err := os.WriteFile(activeLayout.HandoffPath, []byte(handoff), 0o644); err != nil {
+		if err := writeRuntimeFile(activeLayout.HandoffPath, []byte(handoff)); err != nil {
 			return FinalResult{}, r.failRun(activeLayout, &status, "retryable_error", err)
 		}
 		inputs := InputsRecord{
@@ -668,7 +671,7 @@ func runAcceptance(ctx context.Context, executionRoot, phaseDir, outputFile stri
 	summary := acceptanceSummary(taskState, executionRoot, results)
 	body := acceptanceArtifactBody(taskState, executionRoot, heuristic, results)
 	artifactPath := filepath.Join(phaseDir, filepath.Base(outputFile))
-	if err := os.WriteFile(artifactPath, []byte(body+"\n"), 0o644); err != nil {
+	if err := writeRuntimeFile(artifactPath, []byte(body+"\n")); err != nil {
 		return FinalResult{}, nil, err
 	}
 	return FinalResult{
@@ -1479,7 +1482,7 @@ func writeLessons(paths layout.Layout, detail request.Detail, status Status, qua
 	default:
 		lines = append(lines, "- Add explicit done_when criteria and acceptance commands when practical.")
 	}
-	return os.WriteFile(paths.LessonsPath, []byte(strings.TrimSpace(strings.Join(lines, "\n"))+"\n"), 0o644)
+	return writeRuntimeFile(paths.LessonsPath, []byte(strings.TrimSpace(strings.Join(lines, "\n"))+"\n"))
 }
 
 func readLatestHandoff(paths layout.Layout) string {
@@ -1634,7 +1637,10 @@ func latestReviewContext(paths layout.Layout, status Status) (*priorReviewContex
 }
 
 func materializeArtifacts(phaseDir, outputFile string, artifacts map[string]string) ([]string, error) {
-	if err := os.MkdirAll(phaseDir, 0o755); err != nil {
+	if err := os.MkdirAll(phaseDir, layout.RuntimeDirMode); err != nil {
+		return nil, err
+	}
+	if err := os.Chmod(phaseDir, layout.RuntimeDirMode); err != nil {
 		return nil, err
 	}
 	type artifactFile struct {
@@ -1667,12 +1673,25 @@ func materializeArtifacts(phaseDir, outputFile string, artifacts map[string]stri
 	paths := make([]string, 0, len(files))
 	for _, file := range files {
 		path := filepath.Join(phaseDir, file.name)
-		if err := os.WriteFile(path, []byte(file.body), 0o644); err != nil {
+		if err := writeRuntimeFile(path, []byte(file.body)); err != nil {
 			return nil, err
 		}
 		paths = append(paths, path)
 	}
 	return paths, nil
+}
+
+func writeRuntimeFile(path string, data []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), layout.RuntimeDirMode); err != nil {
+		return err
+	}
+	if err := os.Chmod(filepath.Dir(path), layout.RuntimeDirMode); err != nil {
+		return err
+	}
+	if err := os.WriteFile(path, data, layout.RuntimeFileMode); err != nil {
+		return err
+	}
+	return os.Chmod(path, layout.RuntimeFileMode)
 }
 
 func cleanArtifactName(name string) (string, bool) {
@@ -1729,20 +1748,26 @@ func (r Runtime) appendTrace(paths layout.Layout, event TraceEvent) error {
 	if strings.TrimSpace(event.At) == "" {
 		event.At = r.now().Format(time.RFC3339)
 	}
-	if err := os.MkdirAll(filepath.Dir(paths.TracePath), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(paths.TracePath), layout.RuntimeDirMode); err != nil {
+		return err
+	}
+	if err := os.Chmod(filepath.Dir(paths.TracePath), layout.RuntimeDirMode); err != nil {
 		return err
 	}
 	data, err := json.Marshal(event)
 	if err != nil {
 		return err
 	}
-	f, err := os.OpenFile(paths.TracePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	f, err := os.OpenFile(paths.TracePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, layout.RuntimeFileMode)
 	if err != nil {
 		return err
 	}
 	defer func() {
 		_ = f.Close()
 	}()
+	if err := f.Chmod(layout.RuntimeFileMode); err != nil {
+		return err
+	}
 	if _, err := f.Write(append(data, '\n')); err != nil {
 		return err
 	}

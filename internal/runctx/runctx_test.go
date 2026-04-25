@@ -111,6 +111,8 @@ func TestSaveCreatesParentDirs(t *testing.T) {
 	if _, err := os.Stat(path); err != nil {
 		t.Fatalf("Stat: %v", err)
 	}
+	assertMode(t, filepath.Dir(path), privateDirMode)
+	assertMode(t, path, privateFileMode)
 }
 
 func TestLoadNonExistentFile(t *testing.T) {
@@ -127,5 +129,16 @@ func writeContextFile(t *testing.T, path, body string) {
 	}
 	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
 		t.Fatalf("WriteFile: %v", err)
+	}
+}
+
+func assertMode(t *testing.T, path string, want os.FileMode) {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("Stat(%s): %v", path, err)
+	}
+	if got := info.Mode().Perm(); got != want {
+		t.Fatalf("mode(%s) = %v, want %v", path, got, want)
 	}
 }
