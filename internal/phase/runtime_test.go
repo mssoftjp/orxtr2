@@ -174,7 +174,31 @@ func TestRuntimeRunWritesCurrentLayout(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadFile(trace): %v", err)
 	}
-	for _, want := range []string{`"event":"run_started"`, `"event":"phase_started"`, `"event":"phase_completed"`, `"event":"router_decision"`, `"event":"lessons_written"`, `"event":"quality_gate"`} {
+	for _, want := range []string{`"event":"run_started"`, `"event":"phase_started"`, `"event":"prompt_prepared"`, `"event":"phase_completed"`, `"event":"router_decision"`, `"event":"lessons_written"`, `"event":"quality_gate"`} {
+		if !strings.Contains(string(traceBody), want) {
+			t.Fatalf("trace missing %q:\n%s", want, string(traceBody))
+		}
+	}
+}
+
+func TestRecordPromptMetricsWarnsWhenPromptExceedsSoftBudget(t *testing.T) {
+	root := t.TempDir()
+	paths := layout.New(root)
+	if err := paths.EnsureRunDirs(); err != nil {
+		t.Fatalf("EnsureRunDirs: %v", err)
+	}
+	status := Status{}
+	rt := Runtime{}
+	prompt := strings.Repeat("x", promptSoftBudgetBytes+1)
+	rt.recordPromptMetrics(paths, &status, "implement", filepath.Join(paths.PhaseDir(1, "implement"), "prompt.md"), prompt)
+	if len(status.Warnings) != 1 || !strings.Contains(status.Warnings[0], "prompt budget: phase implement") {
+		t.Fatalf("warnings = %#v", status.Warnings)
+	}
+	traceBody, err := os.ReadFile(paths.TracePath)
+	if err != nil {
+		t.Fatalf("ReadFile(trace): %v", err)
+	}
+	for _, want := range []string{`"event":"prompt_prepared"`, `"prompt_bytes":32769`, `"soft_budget":32768`} {
 		if !strings.Contains(string(traceBody), want) {
 			t.Fatalf("trace missing %q:\n%s", want, string(traceBody))
 		}

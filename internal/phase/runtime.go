@@ -331,9 +331,11 @@ func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) 
 			return FinalResult{}, r.failRun(activeLayout, &status, "retryable_error", err)
 		}
 		prompt := buildPhasePrompt(detail, phaseCfg, status, activeLayout, workingTreeSummary, execution.EnvironmentContext, latestReview)
-		if err := os.WriteFile(filepath.Join(phaseDir, "prompt.md"), []byte(prompt), 0o644); err != nil {
+		promptPath := filepath.Join(phaseDir, "prompt.md")
+		if err := os.WriteFile(promptPath, []byte(prompt), 0o644); err != nil {
 			return FinalResult{}, r.failRun(activeLayout, &status, "retryable_error", err)
 		}
+		r.recordPromptMetrics(activeLayout, &status, phaseCfg.Name, promptPath, prompt)
 		phaseCtx := ctx
 		cancelPhase := func() {}
 		if phaseCfg.TimeoutSeconds > 0 {
@@ -684,7 +686,10 @@ type acceptanceCommandResult struct {
 	ExitCode int
 }
 
-const maxPromptArtifactBytes = 4 * 1024
+const (
+	maxPromptArtifactBytes = 4 * 1024
+	promptSoftBudgetBytes  = 32 * 1024
+)
 
 func acceptanceSummary(taskState, executionRoot string, results []acceptanceCommandResult) string {
 	if len(results) == 0 {
@@ -987,6 +992,27 @@ func compactHandoffForPhasePrompt(handoff string) string {
 	return strings.TrimSpace(strings.Join(out, "\n"))
 }
 
+func (r Runtime) recordPromptMetrics(paths layout.Layout, status *Status, phaseName, promptPath, prompt string) {
+	promptBytes := len([]byte(prompt))
+	detail := map[string]any{
+		"prompt_path":  promptPath,
+		"prompt_bytes": promptBytes,
+		"soft_budget":  promptSoftBudgetBytes,
+	}
+	var summary string
+	if promptBytes > promptSoftBudgetBytes && status != nil {
+		summary = fmt.Sprintf("prompt budget: phase %s prompt is %d bytes (soft budget %d bytes)", phaseName, promptBytes, promptSoftBudgetBytes)
+		status.Warnings = append(status.Warnings, summary)
+		detail["warning"] = summary
+	}
+	r.trace(paths, status, TraceEvent{
+		Event:   "prompt_prepared",
+		Phase:   phaseName,
+		Summary: summary,
+		Detail:  detail,
+	})
+}
+
 func buildEnvironmentContext(phaseCfg config.PhaseConfig, status provider.Status, fallbackProvider string) []string {
 	if status.OK {
 		return nil
@@ -1240,6 +1266,7 @@ func evaluateQualityGate(detail request.Detail, cfg config.Config, status Status
 		"phase ",
 		"quality gate:",
 		"loop guard:",
+		"prompt budget:",
 	)
 
 	switch {

@@ -216,7 +216,7 @@ Finished runs also include a deterministic quality gate under `current_run.quali
 
 Non-verified completions are also surfaced as `quality gate:` warnings so plain `orxtr2 run` output does not hide weak evidence.
 
-Each run also writes `.orxtr2/current/trace.jsonl`, a compact event log for run start, phase start/completion, router decisions, and quality-gate outcomes. Trace write failures are warnings only; they do not block the main run.
+Each run also writes `.orxtr2/current/trace.jsonl`, a compact event log for run start, prompt preparation, phase start/completion, router decisions, and quality-gate outcomes. Phase prompt byte sizes are recorded there; prompts above the soft budget become `prompt budget:` warnings. Trace write failures are warnings only; they do not block the main run.
 
 Finished runs also write `.orxtr2/current/lessons.md`, a compact deterministic note that carries forward quality reasons, open items, risks, runtime warnings, and next-run hints. `orxtr2 show health` validates the current run's status, detail, phase catalog, router decision, handoff, trace, and lessons artifacts.
 
