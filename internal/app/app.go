@@ -269,6 +269,9 @@ func (a App) runShow(args []string, stdout, stderr io.Writer) int {
 		}
 		writef(stdout, "state: %s\n", report.CurrentRun.RunState)
 		writef(stdout, "task_state: %s\n", firstOrNone(report.CurrentRun.TaskState))
+		if report.CurrentRun.Quality != nil {
+			writef(stdout, "quality: %s verification=%s confidence=%s\n", report.CurrentRun.Quality.Completion, report.CurrentRun.Quality.VerificationLevel, report.CurrentRun.Quality.Confidence)
+		}
 		writef(stdout, "phase: %s (%d/%d)\n", firstOrNone(report.CurrentRun.CurrentPhase), report.CurrentRun.PhaseIndex, report.CurrentRun.TotalPhases)
 		if len(report.CurrentRun.PhaseRuns) > 0 {
 			writef(stdout, "phase_runs: %s\n", formatPhaseRuns(report.CurrentRun.PhaseRuns))
@@ -277,10 +280,23 @@ func (a App) runShow(args []string, stdout, stderr io.Writer) int {
 		writef(stdout, "backup: %s\n", report.Backup.Summary)
 		writef(stdout, "backup_next: %s\n", report.Backup.NextPath)
 		writef(stdout, "updated_at: %s\n", firstOrNone(report.CurrentRun.UpdatedAt))
+		writef(stdout, "trace: %s\n", report.CurrentRun.TracePath)
 		writef(stdout, "summary: %s\n", firstOrNone(report.CurrentRun.Summary))
 		return 0
 	case "detail":
 		return printCurrentFile(stdout, stderr, l.DetailPath, "no current run detail")
+	case "trace":
+		if *jsonOut {
+			events, err := readTraceEvents(l.TracePath)
+			if err != nil {
+				writeln(stderr, err)
+				return 1
+			}
+			return writeJSON(stdout, stderr, events)
+		}
+		return printCurrentFile(stdout, stderr, l.TracePath, "no current run trace")
+	case "lessons":
+		return printCurrentFile(stdout, stderr, l.LessonsPath, "no current run lessons")
 	case "config":
 		if source.Kind == "default" {
 			if cfgErr != nil {
@@ -320,6 +336,23 @@ func (a App) runShow(args []string, stdout, stderr io.Writer) int {
 		}
 		writef(stdout, "path: %s\n", l.LatestRouterPath)
 		return 0
+	case "health":
+		report := newHealthReport(l)
+		if *jsonOut {
+			return writeJSON(stdout, stderr, report)
+		}
+		writef(stdout, "status: %s\n", report.Status)
+		for _, check := range report.Checks {
+			line := fmt.Sprintf("%s: %s", check.Name, check.Status)
+			if strings.TrimSpace(check.Path) != "" {
+				line += " " + check.Path
+			}
+			if strings.TrimSpace(check.Error) != "" {
+				line += " error=" + check.Error
+			}
+			writeln(stdout, line)
+		}
+		return 0
 	case "phase":
 		rest := fs.Args()
 		if len(rest) < 1 {
@@ -334,7 +367,7 @@ func (a App) runShow(args []string, stdout, stderr io.Writer) int {
 		writef(stdout, "latest phase output for %s: %s\n", rest[0], matches[len(matches)-1])
 		return 0
 	default:
-		writeln(stderr, "show [status|detail|config|router|phase <name>] [--json]")
+		writeln(stderr, "show [status|detail|trace|lessons|config|router|health|phase <name>] [--json]")
 		return 1
 	}
 }
@@ -622,24 +655,26 @@ type configSourceView struct {
 }
 
 type currentRunView struct {
-	Present         bool           `json:"present"`
-	StatusPath      string         `json:"status_path"`
-	RunState        string         `json:"run_state"`
-	TaskState       string         `json:"task_state"`
-	CurrentPhase    string         `json:"current_phase"`
-	PhaseIndex      int            `json:"phase_index"`
-	TotalPhases     int            `json:"total_phases"`
-	ExecutionRoot   string         `json:"execution_root"`
-	StartedAt       string         `json:"started_at"`
-	UpdatedAt       string         `json:"updated_at"`
-	FinishedAt      string         `json:"finished_at"`
-	LastPhaseDir    string         `json:"last_phase_dir"`
-	LastResultPath  string         `json:"last_result_path"`
-	LastRouterPath  string         `json:"last_router_path"`
-	Summary         string         `json:"summary"`
-	Warnings        []string       `json:"warnings"`
-	PhaseRuns       map[string]int `json:"phase_runs"`
-	CompletedPhases []string       `json:"completed_phases"`
+	Present         bool               `json:"present"`
+	StatusPath      string             `json:"status_path"`
+	TracePath       string             `json:"trace_path"`
+	RunState        string             `json:"run_state"`
+	TaskState       string             `json:"task_state"`
+	Quality         *phase.QualityGate `json:"quality,omitempty"`
+	CurrentPhase    string             `json:"current_phase"`
+	PhaseIndex      int                `json:"phase_index"`
+	TotalPhases     int                `json:"total_phases"`
+	ExecutionRoot   string             `json:"execution_root"`
+	StartedAt       string             `json:"started_at"`
+	UpdatedAt       string             `json:"updated_at"`
+	FinishedAt      string             `json:"finished_at"`
+	LastPhaseDir    string             `json:"last_phase_dir"`
+	LastResultPath  string             `json:"last_result_path"`
+	LastRouterPath  string             `json:"last_router_path"`
+	Summary         string             `json:"summary"`
+	Warnings        []string           `json:"warnings"`
+	PhaseRuns       map[string]int     `json:"phase_runs"`
+	CompletedPhases []string           `json:"completed_phases"`
 }
 
 type routerView struct {
@@ -681,6 +716,19 @@ type statusReport struct {
 	CurrentRun    currentRunView     `json:"current_run"`
 	Worktree      phaseWorktreeInfo  `json:"worktree"`
 	Backup        layout.BackupState `json:"backup"`
+}
+
+type healthReport struct {
+	Version int           `json:"version"`
+	Status  string        `json:"status"`
+	Checks  []healthCheck `json:"checks"`
+}
+
+type healthCheck struct {
+	Name   string `json:"name"`
+	Status string `json:"status"`
+	Path   string `json:"path,omitempty"`
+	Error  string `json:"error,omitempty"`
 }
 
 type phaseProviderView struct {
@@ -846,12 +894,13 @@ func worktreeSummary(info phaseWorktreeInfo) string {
 }
 
 func newCurrentRunView(path string, status *phase.Status) currentRunView {
-	view := currentRunView{Present: status != nil, StatusPath: path, Warnings: []string{}, PhaseRuns: map[string]int{}, CompletedPhases: []string{}}
+	view := currentRunView{Present: status != nil, StatusPath: path, TracePath: filepath.Join(filepath.Dir(path), "trace.jsonl"), Warnings: []string{}, PhaseRuns: map[string]int{}, CompletedPhases: []string{}}
 	if status == nil {
 		return view
 	}
 	view.RunState = status.RunState
 	view.TaskState = status.TaskState
+	view.Quality = status.Quality
 	view.CurrentPhase = status.CurrentPhase
 	view.PhaseIndex = status.PhaseIndex
 	view.TotalPhases = status.TotalPhases
@@ -869,6 +918,143 @@ func newCurrentRunView(path string, status *phase.Status) currentRunView {
 	}
 	view.CompletedPhases = append(view.CompletedPhases, status.CompletedPhases...)
 	return view
+}
+
+func newHealthReport(l layout.Layout) healthReport {
+	checks := []healthCheck{
+		checkJSONFile("status", l.StatusPath, &phase.Status{}),
+		checkJSONFile("detail", l.DetailPath, &struct{}{}),
+		checkJSONFile("phase_catalog", l.PhaseCatalogPath, &[]config.PhaseConfig{}),
+		checkOptionalJSONFile("router_latest", l.LatestRouterPath, &router.Decision{}),
+		checkTextFile("handoff", l.HandoffPath),
+		checkTraceFile(l.TracePath),
+		checkOptionalTextFile("lessons", l.LessonsPath),
+	}
+	status := "ok"
+	for _, check := range checks {
+		if check.Status == "error" {
+			status = "error"
+			break
+		}
+		if check.Status == "missing" && status == "ok" {
+			status = "degraded"
+		}
+	}
+	return healthReport{Version: 1, Status: status, Checks: checks}
+}
+
+func checkJSONFile(name, path string, target any) healthCheck {
+	check := healthCheck{Name: name, Path: path}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			check.Status = "missing"
+		} else {
+			check.Status = "error"
+			check.Error = err.Error()
+		}
+		return check
+	}
+	if err := json.Unmarshal(data, target); err != nil {
+		check.Status = "error"
+		check.Error = err.Error()
+		return check
+	}
+	check.Status = "ok"
+	return check
+}
+
+func checkOptionalJSONFile(name, path string, target any) healthCheck {
+	check := checkJSONFile(name, path, target)
+	if check.Status == "missing" {
+		check.Status = "optional_missing"
+	}
+	return check
+}
+
+func checkTextFile(name, path string) healthCheck {
+	check := healthCheck{Name: name, Path: path}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			check.Status = "missing"
+		} else {
+			check.Status = "error"
+			check.Error = err.Error()
+		}
+		return check
+	}
+	if strings.TrimSpace(string(data)) == "" {
+		check.Status = "empty"
+		return check
+	}
+	check.Status = "ok"
+	return check
+}
+
+func checkOptionalTextFile(name, path string) healthCheck {
+	check := checkTextFile(name, path)
+	if check.Status == "missing" {
+		check.Status = "optional_missing"
+	}
+	return check
+}
+
+func checkTraceFile(path string) healthCheck {
+	check := healthCheck{Name: "trace", Path: path}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			check.Status = "missing"
+		} else {
+			check.Status = "error"
+			check.Error = err.Error()
+		}
+		return check
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) == 0 || strings.TrimSpace(lines[0]) == "" {
+		check.Status = "empty"
+		return check
+	}
+	for _, line := range lines {
+		var event phase.TraceEvent
+		if err := json.Unmarshal([]byte(line), &event); err != nil {
+			check.Status = "error"
+			check.Error = err.Error()
+			return check
+		}
+		if strings.TrimSpace(event.Event) == "" {
+			check.Status = "error"
+			check.Error = "trace event is missing event"
+			return check
+		}
+	}
+	check.Status = "ok"
+	return check
+}
+
+func readTraceEvents(path string) ([]phase.TraceEvent, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return []phase.TraceEvent{}, nil
+		}
+		return nil, err
+	}
+	var events []phase.TraceEvent
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var event phase.TraceEvent
+		if err := json.Unmarshal([]byte(line), &event); err != nil {
+			return nil, err
+		}
+		events = append(events, event)
+	}
+	return events, nil
 }
 
 func formatPhaseRuns(runs map[string]int) string {

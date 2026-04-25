@@ -33,6 +33,7 @@ type FinalResult struct {
 	NextAction       string            `json:"next_action"`
 	Questions        []string          `json:"questions"`
 	Warnings         []string          `json:"warnings"`
+	Quality          *QualityGate      `json:"quality,omitempty"`
 	Artifacts        map[string]string `json:"artifacts,omitempty"`
 	VerifiedCriteria []CriterionCheck  `json:"verified_criteria,omitempty"`
 	Issues           []ReviewIssue     `json:"issues,omitempty"`
@@ -80,6 +81,16 @@ type Status struct {
 	LastRouterPath  string         `json:"last_router_path"`
 	Summary         string         `json:"summary"`
 	Warnings        []string       `json:"warnings"`
+	Quality         *QualityGate   `json:"quality,omitempty"`
+}
+
+type QualityGate struct {
+	Completion        string   `json:"completion"`
+	VerificationLevel string   `json:"verification_level"`
+	Confidence        string   `json:"confidence"`
+	Reasons           []string `json:"reasons"`
+	OpenItems         []string `json:"open_items,omitempty"`
+	Risks             []string `json:"risks,omitempty"`
 }
 
 type InputsRecord struct {
@@ -88,6 +99,22 @@ type InputsRecord struct {
 	LatestPhaseResult string   `json:"latest_phase_result"`
 	Artifacts         []string `json:"artifacts"`
 	RouterContext     string   `json:"router_context"`
+}
+
+type TraceEvent struct {
+	Version           int            `json:"version"`
+	Event             string         `json:"event"`
+	At                string         `json:"at"`
+	Phase             string         `json:"phase,omitempty"`
+	TaskState         string         `json:"task_state,omitempty"`
+	Verdict           string         `json:"verdict,omitempty"`
+	Decision          string         `json:"decision,omitempty"`
+	NextPhase         string         `json:"next_phase,omitempty"`
+	Completion        string         `json:"completion,omitempty"`
+	VerificationLevel string         `json:"verification_level,omitempty"`
+	Confidence        string         `json:"confidence,omitempty"`
+	Summary           string         `json:"summary,omitempty"`
+	Detail            map[string]any `json:"detail,omitempty"`
 }
 
 type Runtime struct {
@@ -116,6 +143,16 @@ type phaseExecution struct {
 type priorReviewContext struct {
 	PhaseName string
 	Result    FinalResult
+}
+
+type AIHandoff struct {
+	Completed      []string `json:"completed"`
+	Evidence       []string `json:"evidence"`
+	ChangedFiles   []string `json:"changed_files"`
+	OpenItems      []string `json:"open_items"`
+	Risks          []string `json:"risks"`
+	NextPhaseFocus string   `json:"next_phase_focus"`
+	Confidence     string   `json:"confidence"`
 }
 
 type phaseRunError struct {
@@ -232,6 +269,15 @@ func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) 
 	if err := runLayout.WriteJSON(runLayout.StatusPath, status); err != nil {
 		return FinalResult{}, err
 	}
+	r.trace(runLayout, &status, TraceEvent{
+		Event: "run_started",
+		Detail: map[string]any{
+			"execution_root": executionRoot,
+			"worktree_mode":  wt.Mode,
+			"worktree_root":  worktreeRoot,
+			"provider_hint":  opts.ProviderHint,
+		},
+	})
 	if err := runLayout.ActivateRun(); err != nil {
 		return FinalResult{}, err
 	}
@@ -239,6 +285,7 @@ func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) 
 
 	nextPhase := resolvedPhases[0].Name
 	semanticRetried := map[string]bool{}
+	outcomeSignatures := map[string]string{}
 	var final FinalResult
 	for step := 1; step <= totalCap; step++ {
 		if ctx.Err() != nil {
@@ -258,6 +305,16 @@ func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) 
 		status.PhaseRuns[phaseCfg.Name]++
 		status.Warnings = append(status.Warnings, execution.Warnings...)
 		status.UpdatedAt = r.now().Format(time.RFC3339)
+		r.trace(activeLayout, &status, TraceEvent{
+			Event: "phase_started",
+			Phase: phaseCfg.Name,
+			Detail: map[string]any{
+				"step":     step,
+				"provider": phaseCfg.Provider,
+				"model":    phaseCfg.Model,
+				"mode":     phaseCfg.Mode,
+			},
+		})
 		if err := activeLayout.WriteJSON(activeLayout.StatusPath, status); err != nil {
 			return FinalResult{}, err
 		}
@@ -274,9 +331,11 @@ func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) 
 			return FinalResult{}, r.failRun(activeLayout, &status, "retryable_error", err)
 		}
 		prompt := buildPhasePrompt(detail, phaseCfg, status, activeLayout, workingTreeSummary, execution.EnvironmentContext, latestReview)
-		if err := os.WriteFile(filepath.Join(phaseDir, "prompt.md"), []byte(prompt), 0o644); err != nil {
+		promptPath := filepath.Join(phaseDir, "prompt.md")
+		if err := os.WriteFile(promptPath, []byte(prompt), 0o644); err != nil {
 			return FinalResult{}, r.failRun(activeLayout, &status, "retryable_error", err)
 		}
+		r.recordPromptMetrics(activeLayout, &status, phaseCfg.Name, promptPath, prompt)
 		phaseCtx := ctx
 		cancelPhase := func() {}
 		if phaseCfg.TimeoutSeconds > 0 {
@@ -308,6 +367,17 @@ func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) 
 		if err := activeLayout.WriteJSON(resultPath, result); err != nil {
 			return FinalResult{}, r.failRun(activeLayout, &status, "retryable_error", err)
 		}
+		loopSignature := phaseLoopSignature(phaseCfg, result, gitDiffStat(ctx, executionRoot))
+		if previous := outcomeSignatures[phaseCfg.Name]; previous != "" && previous == loopSignature {
+			warning := fmt.Sprintf("loop guard: phase %s repeated the same outcome without meaningful progress", phaseCfg.Name)
+			status.Warnings = append(status.Warnings, warning)
+			r.trace(activeLayout, &status, TraceEvent{
+				Event:   "loop_guard",
+				Phase:   phaseCfg.Name,
+				Summary: warning,
+			})
+		}
+		outcomeSignatures[phaseCfg.Name] = loopSignature
 		if semanticRetry && !semanticRetried[phaseCfg.Name] && status.PhaseRuns[phaseCfg.Name] < phaseCfg.MaxRuns {
 			semanticRetried[phaseCfg.Name] = true
 			status.Warnings = append(status.Warnings, fmt.Sprintf("phase %s: semantic validation failed; retrying (%d/%d)", phaseCfg.Name, status.PhaseRuns[phaseCfg.Name], phaseCfg.MaxRuns))
@@ -319,7 +389,11 @@ func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) 
 			step--
 			continue
 		}
-		handoff := buildHandoff(detail, phaseCfg, result, artifactPaths)
+		handoffTreeSummary := gitWorkingTreeContext(ctx, executionRoot, true)
+		handoff, handoffErr := r.buildHandoff(ctx, opts.Config.Router, detail, phaseCfg, result, artifactPaths, handoffTreeSummary, executionRoot, shouldCompileAIHandoff(phaseCfg, result))
+		if handoffErr != nil {
+			status.Warnings = append(status.Warnings, fmt.Sprintf("ai handoff fallback after %s: %v", phaseCfg.Name, handoffErr))
+		}
 		if err := os.WriteFile(activeLayout.HandoffPath, []byte(handoff), 0o644); err != nil {
 			return FinalResult{}, r.failRun(activeLayout, &status, "retryable_error", err)
 		}
@@ -339,6 +413,17 @@ func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) 
 		status.Summary = result.SummaryMD
 		status.Warnings = append(status.Warnings, phaseWarnings(phaseCfg, result.Warnings)...)
 		status.UpdatedAt = r.now().Format(time.RFC3339)
+		r.trace(activeLayout, &status, TraceEvent{
+			Event:     "phase_completed",
+			Phase:     phaseCfg.Name,
+			TaskState: result.TaskState,
+			Verdict:   result.Verdict,
+			Summary:   result.SummaryMD,
+			Detail: map[string]any{
+				"artifact_count": len(artifactPaths),
+				"result_path":    resultPath,
+			},
+		})
 		if err := activeLayout.WriteJSON(activeLayout.StatusPath, status); err != nil {
 			return FinalResult{}, r.failRun(activeLayout, &status, "retryable_error", err)
 		}
@@ -377,7 +462,38 @@ func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) 
 		}
 		status.LastRouterPath = routePath
 		status.UpdatedAt = r.now().Format(time.RFC3339)
+		r.trace(activeLayout, &status, TraceEvent{
+			Event:     "router_decision",
+			Phase:     phaseCfg.Name,
+			Decision:  decision.Decision,
+			NextPhase: decision.NextPhase,
+			Summary:   decision.Reason,
+			Detail: map[string]any{
+				"source":      decision.Source,
+				"reason_code": decision.ReasonCode,
+			},
+		})
 		if decision.Decision != "continue" {
+			quality := evaluateQualityGate(detail, opts.Config, status, phaseCfg, result, handoff, decision)
+			status.Quality = &quality
+			status.Warnings = append(status.Warnings, qualityWarnings(quality)...)
+			if err := writeLessons(activeLayout, detail, status, quality, result); err != nil {
+				status.Warnings = append(status.Warnings, "lessons write failed: "+err.Error())
+			} else {
+				r.trace(activeLayout, &status, TraceEvent{Event: "lessons_written", Phase: phaseCfg.Name, Detail: map[string]any{"path": activeLayout.LessonsPath}})
+			}
+			r.trace(activeLayout, &status, TraceEvent{
+				Event:             "quality_gate",
+				Phase:             phaseCfg.Name,
+				Completion:        quality.Completion,
+				VerificationLevel: quality.VerificationLevel,
+				Confidence:        quality.Confidence,
+				Detail: map[string]any{
+					"reasons":    quality.Reasons,
+					"open_items": quality.OpenItems,
+					"risks":      quality.Risks,
+				},
+			})
 			status.RunState = "finished"
 			status.TaskState = decision.Decision
 			status.FinishedAt = r.now().Format(time.RFC3339)
@@ -393,6 +509,7 @@ func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) 
 				NextAction: result.NextAction,
 				Questions:  questionsForFinal(decision, result),
 				Warnings:   status.Warnings,
+				Quality:    &quality,
 			}
 			if final.TaskState == "done" && phaseCfg.Name == "acceptance" && result.TaskState == "done" {
 				final.Questions = nil
@@ -512,14 +629,13 @@ func (r Runtime) decideNext(ctx context.Context, routerModel config.ModelConfig,
 	}
 	detailJSON, _ := json.Marshal(detail)
 	statusJSON, _ := json.Marshal(status)
-	resultBytes, _ := os.ReadFile(latestResult)
 	engine := router.Engine{Broker: r.Broker, Model: routerModel, WorkspaceRoot: executionRoot}
 	return engine.Decide(ctx, router.Input{
 		DetailJSON:       string(detailJSON),
 		StatusJSON:       string(statusJSON),
 		PhaseCatalog:     phases,
 		Handoff:          handoff,
-		LatestResult:     string(resultBytes),
+		LatestResult:     compactLatestResultForPrompt(latestResult),
 		ArtifactPaths:    artifacts,
 		GitSummary:       gitSummary,
 		LastPhase:        lastPhase,
@@ -570,7 +686,10 @@ type acceptanceCommandResult struct {
 	ExitCode int
 }
 
-const maxPromptArtifactBytes = 8 * 1024
+const (
+	maxPromptArtifactBytes = 4 * 1024
+	promptSoftBudgetBytes  = 32 * 1024
+)
 
 func acceptanceSummary(taskState, executionRoot string, results []acceptanceCommandResult) string {
 	if len(results) == 0 {
@@ -645,9 +764,19 @@ func buildPhasePrompt(detail request.Detail, phaseCfg config.PhaseConfig, status
 	sections = append(sections, fmt.Sprintf("Current phase: %s", phaseCfg.Name))
 	sections = append(sections, fmt.Sprintf("Purpose: %s", phaseCfg.Purpose))
 	sections = append(sections, fmt.Sprintf("Instructions: %s", phaseCfg.Instructions))
-	sections = append(sections, fmt.Sprintf("Required artifact: %s (return it in artifacts with this exact filename)", phaseCfg.OutputFile))
-	sections = append(sections, "Artifact rule: do not create or modify that artifact file in the workspace root; return it only via the structured artifacts field so orxtr2 can materialize it under .orxtr2/current/phases/.")
-	sections = append(sections, "Workspace hygiene: do not leave generated binaries, scratch notes, or temporary files in the repository tree. If you run build commands that would create local outputs, use a temporary output path or remove the artifact before finishing.")
+	sections = append(sections, fmt.Sprintf("Required artifact: %s (return this exact filename via structured artifacts only)", phaseCfg.OutputFile))
+	sections = append(sections, "Workspace hygiene: keep generated binaries and scratch files outside the repo root.")
+	sections = append(sections, "", "## Capability policy")
+	capLine := fmt.Sprintf("- write_files=`%t`; network=`%t`", phaseCfg.Capabilities.WriteFiles, phaseCfg.Capabilities.Network)
+	if len(phaseCfg.Capabilities.Commands) == 0 {
+		capLine += "; commands=not explicitly allowlisted"
+	} else {
+		capLine += "; commands=" + strings.Join(phaseCfg.Capabilities.Commands, " | ")
+	}
+	sections = append(sections, capLine)
+	if profile := readWorkspaceProfile(paths); profile != "" {
+		sections = append(sections, "", "## Workspace profile", profile)
+	}
 	if len(environmentContext) > 0 {
 		sections = append(sections, "", "## Environment context")
 		for _, line := range environmentContext {
@@ -713,8 +842,13 @@ func buildPhasePrompt(detail request.Detail, phaseCfg config.PhaseConfig, status
 			sections = append(sections, "- "+item)
 		}
 	}
-	sections = append(sections, "", "## Raw request", detail.RawRequest)
+	if shouldIncludeRawRequest(phaseCfg, detail) {
+		sections = append(sections, "", "## Raw request", detail.RawRequest)
+	}
 	if phaseCfg.Name != "plan" {
+		if handoff := readLatestHandoff(paths); handoff != "" {
+			sections = append(sections, "", "## AI handoff from previous phase", compactHandoffForPhasePrompt(handoff))
+		}
 		planContent := readPriorArtifact(paths, status, "plan.md")
 		if planContent != "" {
 			sections = append(sections, "", "## Plan artifact", planContent)
@@ -825,6 +959,60 @@ func buildPhasePrompt(detail request.Detail, phaseCfg config.PhaseConfig, status
 	return strings.TrimSpace(strings.Join(sections, "\n")) + "\n"
 }
 
+func shouldIncludeRawRequest(phaseCfg config.PhaseConfig, detail request.Detail) bool {
+	raw := strings.TrimSpace(detail.RawRequest)
+	if raw == "" {
+		return false
+	}
+	if phaseCfg.Name == "plan" {
+		return true
+	}
+	structured := strings.Join(append(append([]string{detail.Goal}, detail.Tasks...), detail.DoneWhen...), " ")
+	return strings.TrimSpace(structured) == ""
+}
+
+func compactHandoffForPhasePrompt(handoff string) string {
+	lines := strings.Split(strings.TrimSpace(handoff), "\n")
+	out := make([]string, 0, len(lines))
+	skip := false
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "## Goal" {
+			skip = true
+			continue
+		}
+		if skip && strings.HasPrefix(trimmed, "## ") {
+			skip = false
+		}
+		if skip {
+			continue
+		}
+		out = append(out, line)
+	}
+	return strings.TrimSpace(strings.Join(out, "\n"))
+}
+
+func (r Runtime) recordPromptMetrics(paths layout.Layout, status *Status, phaseName, promptPath, prompt string) {
+	promptBytes := len([]byte(prompt))
+	detail := map[string]any{
+		"prompt_path":  promptPath,
+		"prompt_bytes": promptBytes,
+		"soft_budget":  promptSoftBudgetBytes,
+	}
+	var summary string
+	if promptBytes > promptSoftBudgetBytes && status != nil {
+		summary = fmt.Sprintf("prompt budget: phase %s prompt is %d bytes (soft budget %d bytes)", phaseName, promptBytes, promptSoftBudgetBytes)
+		status.Warnings = append(status.Warnings, summary)
+		detail["warning"] = summary
+	}
+	r.trace(paths, status, TraceEvent{
+		Event:   "prompt_prepared",
+		Phase:   phaseName,
+		Summary: summary,
+		Detail:  detail,
+	})
+}
+
 func buildEnvironmentContext(phaseCfg config.PhaseConfig, status provider.Status, fallbackProvider string) []string {
 	if status.OK {
 		return nil
@@ -843,6 +1031,143 @@ func buildEnvironmentContext(phaseCfg config.PhaseConfig, status provider.Status
 		lines = append(lines, "Implication: the preferred provider is not authenticated in this environment; continue with the fallback provider.")
 	}
 	return lines
+}
+
+func (r Runtime) buildHandoff(ctx context.Context, modelCfg config.ModelConfig, detail request.Detail, phaseCfg config.PhaseConfig, result FinalResult, artifacts []string, workingTreeSummary string, executionRoot string, compileAI bool) (string, error) {
+	fallback := buildHandoff(detail, phaseCfg, result, artifacts)
+	if r.Broker == nil || !compileAI {
+		return fallback, nil
+	}
+	raw, err := r.Broker.Run(ctx, model.Call{
+		Provider:      modelCfg.Provider,
+		Model:         modelCfg.Model,
+		Effort:        modelCfg.Effort,
+		Mode:          "inspect",
+		Prompt:        buildAIHandoffPrompt(detail, phaseCfg, result, artifacts, workingTreeSummary),
+		WorkspaceRoot: executionRoot,
+		SchemaJSON:    aiHandoffSchema,
+	})
+	if err != nil {
+		return fallback, err
+	}
+	var handoff AIHandoff
+	if err := json.Unmarshal(raw, &handoff); err != nil {
+		return fallback, err
+	}
+	markdown := renderAIHandoff(detail, phaseCfg, result, artifacts, handoff)
+	if strings.TrimSpace(markdown) == "" {
+		return fallback, errors.New("ai handoff returned empty markdown")
+	}
+	return markdown, nil
+}
+
+func shouldCompileAIHandoff(phaseCfg config.PhaseConfig, result FinalResult) bool {
+	return phaseCfg.Name != "acceptance" || result.TaskState != "done"
+}
+
+func buildAIHandoffPrompt(detail request.Detail, phaseCfg config.PhaseConfig, result FinalResult, artifacts []string, workingTreeSummary string) string {
+	var sections []string
+	sections = append(sections,
+		"# orxtr2 handoff compiler",
+		"Translate the completed phase into a concise handoff for the next phase.",
+		"Do not continue the implementation. Do not edit files. Preserve uncertainty instead of inventing certainty.",
+		"Focus on what the next phase needs to know, not on restating the whole transcript.",
+		"",
+		"## Request",
+		"Goal: "+firstNonEmpty(detail.Goal, detail.RawRequest),
+	)
+	if len(detail.Tasks) > 0 {
+		sections = append(sections, "", "Tasks:")
+		for _, task := range detail.Tasks {
+			sections = append(sections, "- "+task)
+		}
+	}
+	if len(detail.DoneWhen) > 0 {
+		sections = append(sections, "", "Done when:")
+		for _, item := range detail.DoneWhen {
+			sections = append(sections, "- "+item)
+		}
+	}
+	sections = append(sections,
+		"",
+		"## Completed phase",
+		"Phase: "+phaseCfg.Name,
+		"Purpose: "+phaseCfg.Purpose,
+		"",
+		"## Structured result",
+		"```json",
+		prettyJSON(compactPromptResult(result)),
+		"```",
+	)
+	if len(artifacts) > 0 {
+		sections = append(sections, "", "## Materialized artifacts")
+		for _, artifact := range artifacts {
+			sections = append(sections, "- "+artifact)
+		}
+	}
+	if strings.TrimSpace(workingTreeSummary) != "" {
+		sections = append(sections, "", "## Working tree evidence", "```text", workingTreeSummary, "```")
+	}
+	sections = append(sections,
+		"",
+		"## Handoff requirements",
+		"- completed: concrete work, checks, or decisions that are done.",
+		"- evidence: file paths, artifacts, test output, or structured-result evidence that supports the completed items.",
+		"- changed_files: repository files that matter to the next phase, if known.",
+		"- open_items: remaining work, unanswered questions, or criteria not yet proven.",
+		"- risks: uncertainty, possible regressions, or weak evidence.",
+		"- next_phase_focus: one concise instruction for the next phase.",
+		"- confidence: high, medium, or low.",
+	)
+	return strings.TrimSpace(strings.Join(sections, "\n")) + "\n"
+}
+
+func renderAIHandoff(detail request.Detail, phaseCfg config.PhaseConfig, result FinalResult, artifacts []string, handoff AIHandoff) string {
+	confidence := strings.ToLower(strings.TrimSpace(handoff.Confidence))
+	switch confidence {
+	case "high", "medium", "low":
+	default:
+		confidence = "medium"
+	}
+	lines := []string{
+		"# handoff",
+		"",
+		"## Goal",
+		firstNonEmpty(detail.Goal, detail.RawRequest),
+		"",
+		"## Latest Phase",
+		fmt.Sprintf("%s: %s", phaseCfg.Name, firstNonEmpty(result.SummaryMD, "no summary")),
+		fmt.Sprintf("- confidence: `%s`", confidence),
+	}
+	if strings.TrimSpace(result.Verdict) != "" {
+		lines = append(lines, fmt.Sprintf("- verdict: `%s`", result.Verdict))
+	}
+	appendHandoffList := func(title string, items []string, empty string) {
+		lines = append(lines, "", "## "+title)
+		items = trimNonEmpty(items)
+		if len(items) == 0 {
+			lines = append(lines, "- "+empty)
+			return
+		}
+		for _, item := range items {
+			lines = append(lines, "- "+item)
+		}
+	}
+	appendHandoffList("Completed", handoff.Completed, "none stated")
+	appendHandoffList("Evidence", handoff.Evidence, "none stated")
+	appendHandoffList("Changed Files", handoff.ChangedFiles, "none stated")
+	appendHandoffList("Open Items", handoff.OpenItems, "none")
+	appendHandoffList("Risks", handoff.Risks, "none stated")
+	lines = append(lines, "", "## Next Phase Focus", firstNonEmpty(strings.TrimSpace(handoff.NextPhaseFocus), result.NextAction, "continue with the next configured phase"))
+	lines = append(lines, "", "## Generated Artifacts")
+	if len(artifacts) == 0 {
+		lines = append(lines, "- none")
+	} else {
+		for _, artifact := range artifacts {
+			lines = append(lines, "- "+artifact)
+		}
+	}
+	return strings.TrimSpace(strings.Join(lines, "\n")) + "\n"
 }
 
 func buildHandoff(detail request.Detail, phaseCfg config.PhaseConfig, result FinalResult, artifacts []string) string {
@@ -892,6 +1217,314 @@ func buildHandoff(detail request.Detail, phaseCfg config.PhaseConfig, result Fin
 	return strings.Join(lines, "\n") + "\n"
 }
 
+func compactPromptResult(result FinalResult) FinalResult {
+	if len(result.Artifacts) == 0 {
+		return result
+	}
+	compacted := result
+	compacted.Artifacts = make(map[string]string, len(result.Artifacts))
+	for name, body := range result.Artifacts {
+		compacted.Artifacts[name] = fmt.Sprintf("content omitted (%d bytes)", len(body))
+	}
+	return compacted
+}
+
+func compactLatestResultForPrompt(path string) string {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	var result FinalResult
+	if err := json.Unmarshal(data, &result); err != nil {
+		return string(data)
+	}
+	return prettyJSON(compactPromptResult(result))
+}
+
+func evaluateQualityGate(detail request.Detail, cfg config.Config, status Status, terminalPhase config.PhaseConfig, result FinalResult, handoff string, decision router.Decision) QualityGate {
+	quality := QualityGate{
+		Completion:        "not_done",
+		VerificationLevel: "none",
+		Confidence:        "low",
+		Reasons:           []string{},
+	}
+	if decision.Decision != "done" {
+		quality.Reasons = append(quality.Reasons, "run ended with task_state "+firstNonEmpty(decision.Decision, result.TaskState, "unknown"))
+		return quality
+	}
+
+	hasDoneWhen := len(detail.DoneWhen) > 0
+	hasAcceptanceCommands := len(cfg.Acceptance.Commands) > 0
+	finishedAcceptance := terminalPhase.Name == "acceptance" && result.TaskState == "done"
+	compilerFallback := detailHasCompilerFallback(detail)
+	openItems := significantHandoffItems(handoffSectionItems(handoff, "Open Items"))
+	risks := significantHandoffItems(handoffSectionItems(handoff, "Risks"))
+	handoffConfidence := handoffConfidence(handoff)
+	hasQualityWarnings := hasWarningsWithAnyPrefix(status.Warnings,
+		"ai handoff fallback",
+		"router fallback",
+		"phase ",
+		"quality gate:",
+		"loop guard:",
+		"prompt budget:",
+	)
+
+	switch {
+	case finishedAcceptance && hasAcceptanceCommands && hasDoneWhen:
+		quality.VerificationLevel = "strong"
+		quality.Reasons = append(quality.Reasons, "done_when criteria were present and acceptance commands passed")
+	case finishedAcceptance && hasAcceptanceCommands:
+		quality.VerificationLevel = "medium"
+		quality.Reasons = append(quality.Reasons, "acceptance commands passed, but done_when criteria were not provided")
+	case hasDoneWhen:
+		quality.VerificationLevel = "weak"
+		quality.Reasons = append(quality.Reasons, "done_when criteria were present, but no automatic acceptance transcript proved the final state")
+	default:
+		quality.VerificationLevel = "none"
+		quality.Reasons = append(quality.Reasons, "no done_when criteria were available for final verification")
+	}
+	if !finishedAcceptance {
+		quality.Reasons = append(quality.Reasons, "run did not finish through the acceptance phase")
+	}
+	if !hasAcceptanceCommands {
+		quality.Reasons = append(quality.Reasons, "acceptance commands were not configured")
+	}
+	if compilerFallback {
+		quality.Reasons = append(quality.Reasons, "request compiler fallback was used")
+	}
+	if len(openItems) > 0 {
+		quality.OpenItems = openItems
+		quality.Reasons = append(quality.Reasons, "handoff still lists open items")
+	}
+	if len(risks) > 0 {
+		quality.Risks = risks
+		quality.Reasons = append(quality.Reasons, "handoff still lists risks")
+	}
+	if handoffConfidence == "low" {
+		quality.Reasons = append(quality.Reasons, "latest handoff confidence is low")
+	}
+	if hasQualityWarnings {
+		quality.Reasons = append(quality.Reasons, "runtime warnings may affect confidence")
+	}
+
+	switch {
+	case quality.VerificationLevel == "strong" && !compilerFallback && len(openItems) == 0 && len(risks) == 0 && handoffConfidence != "low" && !hasQualityWarnings:
+		quality.Completion = "done_verified"
+		quality.Confidence = "high"
+	case len(openItems) > 0 || len(risks) > 0 || handoffConfidence == "low" || hasQualityWarnings:
+		quality.Completion = "done_with_risks"
+		quality.Confidence = "low"
+	default:
+		quality.Completion = "done_unverified"
+		quality.Confidence = "medium"
+	}
+	quality.Reasons = dedupe(quality.Reasons)
+	return quality
+}
+
+func qualityWarnings(quality QualityGate) []string {
+	if quality.Completion == "" || quality.Completion == "done_verified" {
+		return nil
+	}
+	return []string{fmt.Sprintf("quality gate: completion=%s verification_level=%s confidence=%s", quality.Completion, quality.VerificationLevel, quality.Confidence)}
+}
+
+func detailHasCompilerFallback(detail request.Detail) bool {
+	for _, note := range detail.Notes {
+		if strings.HasPrefix(strings.TrimSpace(note), "compiler unavailable:") {
+			return true
+		}
+	}
+	return false
+}
+
+func handoffConfidence(handoff string) string {
+	for _, line := range strings.Split(handoff, "\n") {
+		line = strings.ToLower(strings.TrimSpace(line))
+		if !strings.HasPrefix(line, "- confidence:") {
+			continue
+		}
+		line = strings.TrimPrefix(line, "- confidence:")
+		line = strings.Trim(strings.TrimSpace(line), "`")
+		switch line {
+		case "high", "medium", "low":
+			return line
+		}
+	}
+	return ""
+}
+
+func handoffSectionItems(handoff, title string) []string {
+	lines := strings.Split(handoff, "\n")
+	heading := "## " + title
+	inSection := false
+	var out []string
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "## ") {
+			inSection = trimmed == heading
+			continue
+		}
+		if !inSection {
+			continue
+		}
+		if item, ok := handoffBulletItem(trimmed); ok {
+			out = append(out, item)
+		}
+	}
+	return trimNonEmpty(out)
+}
+
+func handoffBulletItem(line string) (string, bool) {
+	trimmed := strings.TrimSpace(line)
+	switch {
+	case strings.HasPrefix(trimmed, "- "):
+		return strings.TrimSpace(trimmed[2:]), true
+	case strings.HasPrefix(trimmed, "* "):
+		return strings.TrimSpace(trimmed[2:]), true
+	default:
+		return "", false
+	}
+}
+
+func significantHandoffItems(items []string) []string {
+	var out []string
+	for _, item := range trimNonEmpty(items) {
+		normalized := strings.ToLower(strings.Join(strings.Fields(item), " "))
+		switch normalized {
+		case "none", "none stated", "no risks", "no open items":
+			continue
+		default:
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+func hasWarningsWithAnyPrefix(warnings []string, prefixes ...string) bool {
+	for _, warning := range warnings {
+		warning = strings.TrimSpace(warning)
+		for _, prefix := range prefixes {
+			if strings.HasPrefix(warning, prefix) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func phaseLoopSignature(phaseCfg config.PhaseConfig, result FinalResult, gitSummary string) string {
+	parts := []string{
+		phaseCfg.Name,
+		result.TaskState,
+		result.Verdict,
+		normalizeSignatureText(gitSummary),
+	}
+	for _, criterion := range result.VerifiedCriteria {
+		parts = append(parts, normalizeSignatureText(criterion.Criterion), fmt.Sprintf("%t", criterion.Met), normalizeSignatureText(criterion.Evidence))
+	}
+	for _, issue := range result.Issues {
+		parts = append(parts, normalizeSignatureText(issue.ID), normalizeSignatureText(issue.Severity), normalizeSignatureText(issue.File), normalizeSignatureText(issue.Description))
+	}
+	return strings.Join(parts, "|")
+}
+
+func normalizeSignatureText(value string) string {
+	return strings.ToLower(strings.Join(strings.Fields(strings.TrimSpace(value)), " "))
+}
+
+func writeLessons(paths layout.Layout, detail request.Detail, status Status, quality QualityGate, result FinalResult) error {
+	lines := []string{
+		"# Lessons",
+		"",
+		"## Outcome",
+		"- completion: `" + quality.Completion + "`",
+		"- verification_level: `" + quality.VerificationLevel + "`",
+		"- confidence: `" + quality.Confidence + "`",
+		"- task_state: `" + firstNonEmpty(result.TaskState, status.TaskState, "unknown") + "`",
+	}
+	if strings.TrimSpace(detail.Goal) != "" {
+		lines = append(lines, "- goal: "+detail.Goal)
+	}
+	if len(quality.Reasons) > 0 {
+		lines = append(lines, "", "## Quality Reasons")
+		for _, reason := range quality.Reasons {
+			lines = append(lines, "- "+reason)
+		}
+	}
+	if len(quality.OpenItems) > 0 {
+		lines = append(lines, "", "## Carry Forward Open Items")
+		for _, item := range quality.OpenItems {
+			lines = append(lines, "- "+item)
+		}
+	}
+	if len(quality.Risks) > 0 {
+		lines = append(lines, "", "## Carry Forward Risks")
+		for _, risk := range quality.Risks {
+			lines = append(lines, "- "+risk)
+		}
+	}
+	if len(status.Warnings) > 0 {
+		lines = append(lines, "", "## Runtime Warnings")
+		for _, warning := range dedupe(status.Warnings) {
+			lines = append(lines, "- "+warning)
+		}
+	}
+	lines = append(lines, "", "## Next Run Hints")
+	switch quality.Completion {
+	case "done_verified":
+		lines = append(lines, "- Reuse the same acceptance shape when the request is similar.")
+	case "done_with_risks":
+		lines = append(lines, "- Start by checking the open items and risks above before making new changes.")
+	default:
+		lines = append(lines, "- Add explicit done_when criteria and acceptance commands when practical.")
+	}
+	return os.WriteFile(paths.LessonsPath, []byte(strings.TrimSpace(strings.Join(lines, "\n"))+"\n"), 0o644)
+}
+
+func readLatestHandoff(paths layout.Layout) string {
+	data, err := os.ReadFile(paths.HandoffPath)
+	if err != nil {
+		return ""
+	}
+	return truncatePromptArtifact(string(data))
+}
+
+func readWorkspaceProfile(paths layout.Layout) string {
+	workspaceRoot := filepath.Dir(paths.StoreRoot)
+	candidates := []struct {
+		label string
+		path  string
+	}{
+		{label: ".orxtr2/profile.md", path: filepath.Join(paths.StoreRoot, "profile.md")},
+		{label: "AGENTS.md", path: filepath.Join(workspaceRoot, "AGENTS.md")},
+	}
+	var sections []string
+	for _, candidate := range candidates {
+		data, err := os.ReadFile(candidate.path)
+		if err != nil {
+			continue
+		}
+		body := strings.TrimSpace(truncatePromptArtifact(string(data)))
+		if body == "" {
+			continue
+		}
+		sections = append(sections, "### "+candidate.label+"\n"+body)
+	}
+	return strings.TrimSpace(strings.Join(sections, "\n\n"))
+}
+
+func trimNonEmpty(items []string) []string {
+	var out []string
+	for _, item := range items {
+		item = strings.TrimSpace(item)
+		if item != "" {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
 func prettyJSON(value any) string {
 	data, err := json.MarshalIndent(value, "", "  ")
 	if err != nil {
@@ -899,6 +1532,8 @@ func prettyJSON(value any) string {
 	}
 	return string(data)
 }
+
+const aiHandoffSchema = `{"type":"object","additionalProperties":false,"properties":{"completed":{"type":"array","items":{"type":"string"}},"evidence":{"type":"array","items":{"type":"string"}},"changed_files":{"type":"array","items":{"type":"string"}},"open_items":{"type":"array","items":{"type":"string"}},"risks":{"type":"array","items":{"type":"string"}},"next_phase_focus":{"type":"string"},"confidence":{"type":"string","enum":["high","medium","low"]}},"required":["completed","evidence","changed_files","open_items","risks","next_phase_focus","confidence"]}`
 
 func readPriorArtifact(paths layout.Layout, status Status, artifactName string) string {
 	for i := len(status.CompletedPhases) - 1; i >= 0; i-- {
@@ -1002,36 +1637,56 @@ func materializeArtifacts(phaseDir, outputFile string, artifacts map[string]stri
 	if err := os.MkdirAll(phaseDir, 0o755); err != nil {
 		return nil, err
 	}
-	keys := make([]string, 0, len(artifacts))
+	type artifactFile struct {
+		name string
+		body string
+	}
+	files := make([]artifactFile, 0, len(artifacts))
+	seen := map[string]struct{}{}
 	for name := range artifacts {
-		keys = append(keys, name)
+		cleanName, ok := cleanArtifactName(name)
+		if !ok {
+			return nil, fmt.Errorf("artifact name %q must be a plain file name", name)
+		}
+		if _, ok := seen[cleanName]; ok {
+			return nil, fmt.Errorf("duplicate artifact file name %q", cleanName)
+		}
+		seen[cleanName] = struct{}{}
+		files = append(files, artifactFile{name: cleanName, body: artifacts[name]})
 	}
 	if strings.TrimSpace(outputFile) != "" {
-		required := filepath.Base(outputFile)
-		found := false
-		for _, name := range keys {
-			if filepath.Base(name) == required {
-				found = true
-				break
-			}
-		}
-		if !found {
+		required := strings.TrimSpace(outputFile)
+		if _, ok := seen[required]; !ok {
 			return nil, fmt.Errorf("phase output is missing required artifact %q", required)
 		}
 	}
-	if len(keys) == 0 {
+	if len(files) == 0 {
 		return nil, nil
 	}
-	sort.Strings(keys)
-	paths := make([]string, 0, len(keys))
-	for _, name := range keys {
-		path := filepath.Join(phaseDir, filepath.Base(name))
-		if err := os.WriteFile(path, []byte(artifacts[name]), 0o644); err != nil {
+	sort.Slice(files, func(i, j int) bool { return files[i].name < files[j].name })
+	paths := make([]string, 0, len(files))
+	for _, file := range files {
+		path := filepath.Join(phaseDir, file.name)
+		if err := os.WriteFile(path, []byte(file.body), 0o644); err != nil {
 			return nil, err
 		}
 		paths = append(paths, path)
 	}
 	return paths, nil
+}
+
+func cleanArtifactName(name string) (string, bool) {
+	name = strings.TrimSpace(name)
+	if name == "" || name == "." || name == ".." {
+		return "", false
+	}
+	if strings.ContainsAny(name, `/\`) {
+		return "", false
+	}
+	if filepath.Base(name) != name {
+		return "", false
+	}
+	return name, true
 }
 
 func mustPhase(phases []config.PhaseConfig, name string) config.PhaseConfig {
@@ -1057,6 +1712,41 @@ func (r Runtime) now() time.Time {
 		return r.Now()
 	}
 	return time.Now().UTC()
+}
+
+func (r Runtime) trace(paths layout.Layout, status *Status, event TraceEvent) {
+	if err := r.appendTrace(paths, event); err != nil && status != nil {
+		status.Warnings = append(status.Warnings, "trace write failed: "+err.Error())
+	}
+}
+
+func (r Runtime) appendTrace(paths layout.Layout, event TraceEvent) error {
+	event.Event = strings.TrimSpace(event.Event)
+	if event.Event == "" {
+		return nil
+	}
+	event.Version = 1
+	if strings.TrimSpace(event.At) == "" {
+		event.At = r.now().Format(time.RFC3339)
+	}
+	if err := os.MkdirAll(filepath.Dir(paths.TracePath), 0o755); err != nil {
+		return err
+	}
+	data, err := json.Marshal(event)
+	if err != nil {
+		return err
+	}
+	f, err := os.OpenFile(paths.TracePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = f.Close()
+	}()
+	if _, err := f.Write(append(data, '\n')); err != nil {
+		return err
+	}
+	return nil
 }
 
 func newRunID(now time.Time) string {
@@ -1213,6 +1903,7 @@ func (r Runtime) buildRunContext(ctx context.Context, paths layout.Layout, statu
 			NextAction: result.NextAction,
 			Questions:  append([]string(nil), result.Questions...),
 			Warnings:   append([]string(nil), result.Warnings...),
+			Quality:    qualityForContext(status.Quality),
 		},
 		Carryover: runctx.Carryover{
 			HandoffMD:         strings.TrimSpace(handoffMD),
@@ -1225,6 +1916,20 @@ func (r Runtime) buildRunContext(ctx context.Context, paths layout.Layout, statu
 			VerifiedCriteria:  verifiedCriteriaForContext(latestResult.VerifiedCriteria),
 		},
 	}, nil
+}
+
+func qualityForContext(quality *QualityGate) *runctx.Quality {
+	if quality == nil {
+		return nil
+	}
+	return &runctx.Quality{
+		Completion:        quality.Completion,
+		VerificationLevel: quality.VerificationLevel,
+		Confidence:        quality.Confidence,
+		Reasons:           append([]string(nil), quality.Reasons...),
+		OpenItems:         append([]string(nil), quality.OpenItems...),
+		Risks:             append([]string(nil), quality.Risks...),
+	}
 }
 
 func requestConstraints(detail request.Detail) []string {
@@ -1479,11 +2184,26 @@ func gitTrackedFiles(ctx context.Context, executionRoot string, cached bool) []s
 	if cached {
 		args = append(args, "--cached")
 	}
-	return gitLines(ctx, executionRoot, args...)
+	return filterRuntimeGitPaths(gitLines(ctx, executionRoot, args...))
 }
 
 func gitUntrackedFiles(ctx context.Context, executionRoot string) []string {
-	return gitLines(ctx, executionRoot, "ls-files", "--others", "--exclude-standard")
+	return filterRuntimeGitPaths(gitLines(ctx, executionRoot, "ls-files", "--others", "--exclude-standard"))
+}
+
+func filterRuntimeGitPaths(files []string) []string {
+	if len(files) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(files))
+	for _, file := range files {
+		slashPath := strings.Trim(strings.TrimSpace(filepath.ToSlash(file)), "/")
+		if slashPath == ".orxtr" || slashPath == ".orxtr2" || strings.HasPrefix(slashPath, ".orxtr/") || strings.HasPrefix(slashPath, ".orxtr2/") {
+			continue
+		}
+		out = append(out, file)
+	}
+	return out
 }
 
 func gitLines(ctx context.Context, executionRoot string, args ...string) []string {
@@ -1536,7 +2256,9 @@ func untrackedFileSnippet(executionRoot, file string) string {
 	if err != nil {
 		return ""
 	}
-	defer f.Close()
+	defer func() {
+		_ = f.Close()
+	}()
 	// Read only the bytes we need plus one extra to detect truncation.
 	buf := make([]byte, maxUntrackedSnippetBytes+1)
 	n, err := io.ReadFull(f, buf)

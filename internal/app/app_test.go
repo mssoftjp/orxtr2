@@ -56,6 +56,9 @@ func (b *blockingRunBroker) Run(_ context.Context, call model.Call) (json.RawMes
 	if strings.Contains(call.SchemaJSON, `"done_when"`) {
 		return json.RawMessage(`{"goal":"goal","tasks":["task"],"done_when":["done"],"notes":[]}`), nil
 	}
+	if strings.Contains(call.SchemaJSON, `"next_phase_focus"`) {
+		return json.RawMessage(`{"completed":["phase summarized"],"evidence":["structured result"],"changed_files":[],"open_items":[],"risks":[],"next_phase_focus":"continue","confidence":"medium"}`), nil
+	}
 	if strings.Contains(call.SchemaJSON, `"decision"`) {
 		return json.RawMessage(`{"decision":"done","next_phase":"","reason":"complete","questions":[]}`), nil
 	}
@@ -280,6 +283,8 @@ func TestShowHandlesMissingCurrentState(t *testing.T) {
 	}{
 		{args: []string{"status"}, want: "no current run ("},
 		{args: []string{"detail"}, want: "no current run detail"},
+		{args: []string{"trace"}, want: "no current run trace"},
+		{args: []string{"lessons"}, want: "no current run lessons"},
 		{args: []string{"router"}, want: "no current router decision"},
 		{args: []string{"phase", "implement"}, want: "no current phase output for implement"},
 	}
@@ -292,6 +297,47 @@ func TestShowHandlesMissingCurrentState(t *testing.T) {
 		if got := strings.TrimSpace(stdout.String()); !strings.Contains(got, tc.want) {
 			t.Fatalf("show %v = %q, want substring %q", tc.args, got, tc.want)
 		}
+	}
+}
+
+func TestShowTraceAndLessons(t *testing.T) {
+	root := t.TempDir()
+	oldwd, _ := os.Getwd()
+	t.Cleanup(func() { _ = os.Chdir(oldwd) })
+	if err := os.Chdir(root); err != nil {
+		t.Fatalf("Chdir: %v", err)
+	}
+	l := layout.New(root)
+	if err := l.EnsureRunDirs(); err != nil {
+		t.Fatalf("EnsureRunDirs: %v", err)
+	}
+	if err := os.WriteFile(l.TracePath, []byte(`{"version":1,"event":"run_started","at":"2026-04-25T00:00:00Z"}`+"\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile(trace): %v", err)
+	}
+	if err := os.WriteFile(l.LessonsPath, []byte("# Lessons\n\n- keep it small\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile(lessons): %v", err)
+	}
+
+	var traceOut bytes.Buffer
+	var traceErr bytes.Buffer
+	if code := (App{}).runShow([]string{"trace", "--json"}, &traceOut, &traceErr); code != 0 {
+		t.Fatalf("show trace --json exit = %d stderr=%s", code, traceErr.String())
+	}
+	var events []phase.TraceEvent
+	if err := json.Unmarshal(traceOut.Bytes(), &events); err != nil {
+		t.Fatalf("Unmarshal(trace): %v\n%s", err, traceOut.String())
+	}
+	if len(events) != 1 || events[0].Event != "run_started" {
+		t.Fatalf("events = %+v", events)
+	}
+
+	var lessonsOut bytes.Buffer
+	var lessonsErr bytes.Buffer
+	if code := (App{}).runShow([]string{"lessons"}, &lessonsOut, &lessonsErr); code != 0 {
+		t.Fatalf("show lessons exit = %d stderr=%s", code, lessonsErr.String())
+	}
+	if !strings.Contains(lessonsOut.String(), "keep it small") {
+		t.Fatalf("lessons = %q", lessonsOut.String())
 	}
 }
 

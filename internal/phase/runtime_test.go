@@ -17,6 +17,7 @@ import (
 	"github.com/mssoftjp/orxtr2/internal/model"
 	"github.com/mssoftjp/orxtr2/internal/provider"
 	"github.com/mssoftjp/orxtr2/internal/request"
+	"github.com/mssoftjp/orxtr2/internal/router"
 	"github.com/mssoftjp/orxtr2/internal/runctx"
 	"github.com/mssoftjp/orxtr2/internal/workspace"
 )
@@ -32,11 +33,22 @@ type fakeBroker struct {
 
 func (f *fakeBroker) Check(context.Context, string) error { return nil }
 
+func isHandoffCall(call model.Call) bool {
+	return strings.Contains(call.SchemaJSON, `"next_phase_focus"`)
+}
+
+func handoffRaw() json.RawMessage {
+	return json.RawMessage(`{"completed":["phase summarized"],"evidence":["structured result"],"changed_files":[],"open_items":[],"risks":[],"next_phase_focus":"continue with the next phase","confidence":"medium"}`)
+}
+
 func (f *fakeBroker) Run(_ context.Context, call model.Call) (json.RawMessage, error) {
 	if strings.Contains(call.SchemaJSON, `"done_when"`) {
 		f.compilerCalls++
 		f.compilerRoots = append(f.compilerRoots, call.WorkspaceRoot)
 		return json.RawMessage(`{"goal":"fallback goal","tasks":["task"],"done_when":["tests pass"],"notes":[]}`), nil
+	}
+	if isHandoffCall(call) {
+		return handoffRaw(), nil
 	}
 	if strings.Contains(call.SchemaJSON, `"decision"`) {
 		f.routerCalls++
@@ -83,10 +95,32 @@ type deletingOutputDirBroker struct{}
 func (deletingOutputDirBroker) Check(context.Context, string) error { return nil }
 
 func (deletingOutputDirBroker) Run(_ context.Context, call model.Call) (json.RawMessage, error) {
+	if isHandoffCall(call) {
+		return handoffRaw(), nil
+	}
 	if err := os.RemoveAll(call.OutputDir); err != nil {
 		return nil, err
 	}
 	return json.RawMessage(`{"task_state":"done","verdict":"","summary_md":"implement done","next_action":"acceptance","questions":[],"warnings":[],"artifacts":{"implement.md":"# implement\n"}}`), nil
+}
+
+type handoffCaptureBroker struct {
+	prompt string
+}
+
+func (h *handoffCaptureBroker) Check(context.Context, string) error { return nil }
+
+func (h *handoffCaptureBroker) Run(_ context.Context, call model.Call) (json.RawMessage, error) {
+	h.prompt = call.Prompt
+	return json.RawMessage(`{"completed":["checked the implementation"],"evidence":["check.md summarized the weak evidence"],"changed_files":["main.go"],"open_items":["tests still need a stronger signal"],"risks":["verification is partial"],"next_phase_focus":"inspect the weak evidence","confidence":"low"}`), nil
+}
+
+type handoffFailBroker struct{}
+
+func (handoffFailBroker) Check(context.Context, string) error { return nil }
+
+func (handoffFailBroker) Run(context.Context, model.Call) (json.RawMessage, error) {
+	return nil, errors.New("handoff compiler failed")
 }
 
 func TestRuntimeRunWritesCurrentLayout(t *testing.T) {
@@ -123,6 +157,8 @@ func TestRuntimeRunWritesCurrentLayout(t *testing.T) {
 	}
 	for _, path := range []string{
 		filepath.Join(root, ".orxtr2", "current", "detail.json"),
+		filepath.Join(root, ".orxtr2", "current", "trace.jsonl"),
+		filepath.Join(root, ".orxtr2", "current", "lessons.md"),
 		filepath.Join(root, ".orxtr2", "current", "phases", "01-plan", "plan.md"),
 		filepath.Join(root, ".orxtr2", "current", "phases", "02-implement", "implement.md"),
 		filepath.Join(root, ".orxtr2", "current", "phases", "04-inspect", "inspect.md"),
@@ -132,6 +168,39 @@ func TestRuntimeRunWritesCurrentLayout(t *testing.T) {
 	} {
 		if _, err := os.Stat(path); err != nil {
 			t.Fatalf("missing %s: %v", path, err)
+		}
+	}
+	traceBody, err := os.ReadFile(filepath.Join(root, ".orxtr2", "current", "trace.jsonl"))
+	if err != nil {
+		t.Fatalf("ReadFile(trace): %v", err)
+	}
+	for _, want := range []string{`"event":"run_started"`, `"event":"phase_started"`, `"event":"prompt_prepared"`, `"event":"phase_completed"`, `"event":"router_decision"`, `"event":"lessons_written"`, `"event":"quality_gate"`} {
+		if !strings.Contains(string(traceBody), want) {
+			t.Fatalf("trace missing %q:\n%s", want, string(traceBody))
+		}
+	}
+}
+
+func TestRecordPromptMetricsWarnsWhenPromptExceedsSoftBudget(t *testing.T) {
+	root := t.TempDir()
+	paths := layout.New(root)
+	if err := paths.EnsureRunDirs(); err != nil {
+		t.Fatalf("EnsureRunDirs: %v", err)
+	}
+	status := Status{}
+	rt := Runtime{}
+	prompt := strings.Repeat("x", promptSoftBudgetBytes+1)
+	rt.recordPromptMetrics(paths, &status, "implement", filepath.Join(paths.PhaseDir(1, "implement"), "prompt.md"), prompt)
+	if len(status.Warnings) != 1 || !strings.Contains(status.Warnings[0], "prompt budget: phase implement") {
+		t.Fatalf("warnings = %#v", status.Warnings)
+	}
+	traceBody, err := os.ReadFile(paths.TracePath)
+	if err != nil {
+		t.Fatalf("ReadFile(trace): %v", err)
+	}
+	for _, want := range []string{`"event":"prompt_prepared"`, `"prompt_bytes":32769`, `"soft_budget":32768`} {
+		if !strings.Contains(string(traceBody), want) {
+			t.Fatalf("trace missing %q:\n%s", want, string(traceBody))
 		}
 	}
 }
@@ -464,8 +533,8 @@ func TestRuntimeRunRetainsPriorRunDirectoriesAndUpdatesCurrentSymlink(t *testing
 	}
 }
 
-func TestRuntimeRunPreservesPriorCurrentWhenInitFails(t *testing.T) {
-	root := t.TempDir()
+func TestRuntimeRunPreservesPriorCurrentWhenWorktreePrepareFails(t *testing.T) {
+	root := initGitRepo(t)
 	l := layout.New(root)
 	if err := l.EnsureRunDirs(); err != nil {
 		t.Fatalf("EnsureRunDirs: %v", err)
@@ -473,18 +542,21 @@ func TestRuntimeRunPreservesPriorCurrentWhenInitFails(t *testing.T) {
 	if err := os.WriteFile(l.StatusPath, []byte(`{"summary":"prior"}`), 0o644); err != nil {
 		t.Fatalf("WriteFile(status): %v", err)
 	}
-	rt := Runtime{Broker: &compilerErrorBroker{}}
-	_, err := rt.Run(context.Background(), RunOptions{
+	writeFile(t, filepath.Join(root, "dirty.txt"), "untracked\n")
+	ws, err := workspace.Resolve(context.Background(), root)
+	if err != nil {
+		t.Fatalf("workspace.Resolve: %v", err)
+	}
+
+	rt := Runtime{Broker: &fakeBroker{}}
+	_, err = rt.Run(context.Background(), RunOptions{
 		Request:       "Please fix this repository.",
 		RequestSource: "inline",
 		Config:        config.Default(root),
-		Workspace: workspace.Info{
-			Root:          root,
-			InvocationCWD: root,
-		},
-		Layout:       l,
-		ProviderHint: "codex",
-		WorktreeMode: "off",
+		Workspace:     ws,
+		Layout:        l,
+		ProviderHint:  "codex",
+		WorktreeMode:  "auto",
 	})
 	if err == nil {
 		t.Fatal("expected run error")
@@ -907,6 +979,37 @@ func TestBuildPhasePromptSkipsHandoffOnFirstPhase(t *testing.T) {
 	if strings.Contains(prompt, "Handoff path:") {
 		t.Fatalf("prompt should not mention handoff on first phase:\n%s", prompt)
 	}
+	for _, want := range []string{"## Raw request", "ship it"} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("plan prompt missing %q:\n%s", want, prompt)
+		}
+	}
+}
+
+func TestBuildPhasePromptIncludesWorkspaceProfileAndCapabilities(t *testing.T) {
+	root := t.TempDir()
+	paths := layout.New(root)
+	if err := paths.EnsureRunDirs(); err != nil {
+		t.Fatalf("EnsureRunDirs: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "AGENTS.md"), []byte("Use the local test style.\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile(AGENTS): %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".orxtr2", "profile.md"), []byte("Prefer temporary build outputs.\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile(profile): %v", err)
+	}
+	prompt := buildPhasePrompt(request.Detail{RawRequest: "ship it"}, config.PhaseConfig{
+		Name:         "implement",
+		Purpose:      "Implement",
+		Instructions: "Do it",
+		OutputFile:   "implement.md",
+		Capabilities: config.CapabilityPolicy{WriteFiles: true, Network: false, Commands: []string{"go test ./..."}},
+	}, Status{}, paths, "", nil, nil)
+	for _, want := range []string{"## Capability policy", "write_files=`true`", "network=`false`", "go test ./...", "## Workspace profile", "Prefer temporary build outputs.", "Use the local test style."} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("prompt missing %q:\n%s", want, prompt)
+		}
+	}
 }
 
 func TestBuildPhasePromptIncludesStructuredDetailAndDiff(t *testing.T) {
@@ -914,6 +1017,9 @@ func TestBuildPhasePromptIncludesStructuredDetailAndDiff(t *testing.T) {
 	paths := layout.New(root)
 	if err := paths.EnsureRunDirs(); err != nil {
 		t.Fatalf("EnsureRunDirs: %v", err)
+	}
+	if err := os.WriteFile(paths.HandoffPath, []byte("# handoff\n\n## Next Phase Focus\nReview the translated handoff.\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile(handoff): %v", err)
 	}
 	planDir := paths.PhaseDir(1, "plan")
 	if err := os.MkdirAll(planDir, 0o755); err != nil {
@@ -937,16 +1043,16 @@ func TestBuildPhasePromptIncludesStructuredDetailAndDiff(t *testing.T) {
 	for _, want := range []string{
 		"## Goal",
 		"Ship the fix",
-		"Artifact rule: do not create or modify that artifact file in the workspace root",
-		"Workspace hygiene: do not leave generated binaries, scratch notes, or temporary files in the repository tree.",
+		"Required artifact: review.md (return this exact filename via structured artifacts only)",
+		"Workspace hygiene: keep generated binaries and scratch files outside the repo root.",
 		"## Tasks",
 		"- update code",
 		"## Done when",
 		"- tests pass",
 		"## Forbidden",
 		"- do not add dependencies",
-		"## Raw request",
-		"please fix it",
+		"## AI handoff from previous phase",
+		"Review the translated handoff.",
 		"## Plan artifact",
 		"P-1 tests pass",
 		"## Working tree changes",
@@ -959,6 +1065,191 @@ func TestBuildPhasePromptIncludesStructuredDetailAndDiff(t *testing.T) {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("prompt missing %q:\n%s", want, prompt)
 		}
+	}
+	for _, unwanted := range []string{"## Raw request", "please fix it"} {
+		if strings.Contains(prompt, unwanted) {
+			t.Fatalf("prompt unexpectedly contains %q:\n%s", unwanted, prompt)
+		}
+	}
+}
+
+func TestCompactHandoffForPhasePromptDropsDuplicatedGoal(t *testing.T) {
+	handoff := "# handoff\n\n## Goal\nShip it\n\n## Latest Phase\nplan: done\n\n## Next Phase Focus\nimplement"
+	got := compactHandoffForPhasePrompt(handoff)
+	for _, unwanted := range []string{"## Goal", "Ship it"} {
+		if strings.Contains(got, unwanted) {
+			t.Fatalf("handoff prompt context should drop %q:\n%s", unwanted, got)
+		}
+	}
+	for _, want := range []string{"# handoff", "## Latest Phase", "plan: done", "## Next Phase Focus", "implement"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("handoff prompt context missing %q:\n%s", want, got)
+		}
+	}
+}
+
+func TestBuildAIHandoffUsesBrokerTranslation(t *testing.T) {
+	broker := &handoffCaptureBroker{}
+	rt := Runtime{Broker: broker}
+	body, err := rt.buildHandoff(context.Background(), config.ModelConfig{Provider: "codex", Model: "gpt-5.4", Effort: "high"}, request.Detail{
+		Goal:     "Ship it",
+		Tasks:    []string{"implement"},
+		DoneWhen: []string{"tests pass"},
+	}, config.PhaseConfig{Name: "check", Purpose: "Verify", OutputFile: "check.md"}, FinalResult{
+		TaskState: "done",
+		Verdict:   "partial",
+		SummaryMD: "check found weak evidence",
+		Artifacts: map[string]string{
+			"check.md": "small artifact",
+			"large.md": strings.Repeat("x", 9000),
+		},
+	}, []string{"/repo/.orxtr2/current/phases/03-check/check.md"}, "main.go | 2 ++", "/repo", true)
+	if err != nil {
+		t.Fatalf("buildHandoff: %v", err)
+	}
+	for _, want := range []string{
+		"## Completed",
+		"checked the implementation",
+		"## Open Items",
+		"tests still need a stronger signal",
+		"## Next Phase Focus",
+		"inspect the weak evidence",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("handoff missing %q:\n%s", want, body)
+		}
+	}
+	for _, want := range []string{"# orxtr2 handoff compiler", "## Structured result", "check found weak evidence", "main.go | 2 ++"} {
+		if !strings.Contains(broker.prompt, want) {
+			t.Fatalf("handoff prompt missing %q:\n%s", want, broker.prompt)
+		}
+	}
+	for _, want := range []string{"large.md", "content omitted (9000 bytes)"} {
+		if !strings.Contains(broker.prompt, want) {
+			t.Fatalf("handoff prompt missing compact artifact marker %q:\n%s", want, broker.prompt)
+		}
+	}
+	if strings.Contains(broker.prompt, strings.Repeat("x", 9000)) {
+		t.Fatalf("handoff prompt should not include full artifact body")
+	}
+}
+
+func TestBuildAIHandoffFallsBackWhenBrokerFails(t *testing.T) {
+	rt := Runtime{Broker: handoffFailBroker{}}
+	body, err := rt.buildHandoff(context.Background(), config.ModelConfig{Provider: "codex"}, request.Detail{Goal: "Ship it"}, config.PhaseConfig{Name: "plan"}, FinalResult{
+		SummaryMD:  "plan done",
+		NextAction: "implement",
+	}, nil, "", "/repo", true)
+	if err == nil {
+		t.Fatal("expected handoff broker error")
+	}
+	if !strings.Contains(body, "## Latest Phase") || !strings.Contains(body, "plan done") {
+		t.Fatalf("fallback handoff = %s", body)
+	}
+}
+
+func TestCompactLatestResultForPromptOmitsArtifactBodies(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "result.json")
+	result := FinalResult{
+		TaskState: "done",
+		SummaryMD: "implementation completed",
+		Artifacts: map[string]string{
+			"large.md": strings.Repeat("x", 9000),
+		},
+	}
+	data, err := json.Marshal(result)
+	if err != nil {
+		t.Fatalf("Marshal(result): %v", err)
+	}
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatalf("WriteFile(result): %v", err)
+	}
+	promptResult := compactLatestResultForPrompt(path)
+	for _, want := range []string{"large.md", "content omitted (9000 bytes)"} {
+		if !strings.Contains(promptResult, want) {
+			t.Fatalf("compact result missing %q:\n%s", want, promptResult)
+		}
+	}
+	if strings.Contains(promptResult, strings.Repeat("x", 9000)) {
+		t.Fatalf("compact result should not include full artifact body")
+	}
+}
+
+func TestBuildAIHandoffSkipsCompileWhenDisabled(t *testing.T) {
+	broker := &handoffCaptureBroker{}
+	rt := Runtime{Broker: broker}
+	body, err := rt.buildHandoff(context.Background(), config.ModelConfig{Provider: "codex"}, request.Detail{Goal: "Ship it"}, config.PhaseConfig{Name: "acceptance"}, FinalResult{
+		TaskState: "done",
+		SummaryMD: "acceptance done",
+	}, nil, "main.go | 2 ++", "/repo", false)
+	if err != nil {
+		t.Fatalf("buildHandoff: %v", err)
+	}
+	if broker.prompt != "" {
+		t.Fatalf("handoff compiler should not have been called, prompt=%q", broker.prompt)
+	}
+	if !strings.Contains(body, "acceptance done") {
+		t.Fatalf("fallback handoff = %s", body)
+	}
+}
+
+func TestEvaluateQualityGateMarksVerifiedCompletion(t *testing.T) {
+	cfg := config.Default("/repo")
+	cfg.Acceptance.Commands = []string{"go test ./..."}
+	quality := evaluateQualityGate(
+		request.Detail{Goal: "ship", DoneWhen: []string{"tests pass"}},
+		cfg,
+		Status{},
+		config.PhaseConfig{Name: "acceptance"},
+		FinalResult{TaskState: "done", SummaryMD: "Acceptance passed"},
+		"# handoff\n\n## Latest Phase\nacceptance: passed\n- confidence: `high`\n\n## Open Items\n- none\n\n## Risks\n- none stated\n",
+		router.Decision{Decision: "done"},
+	)
+	if quality.Completion != "done_verified" || quality.VerificationLevel != "strong" || quality.Confidence != "high" {
+		t.Fatalf("quality = %+v", quality)
+	}
+	if warnings := qualityWarnings(quality); len(warnings) != 0 {
+		t.Fatalf("warnings = %#v", warnings)
+	}
+}
+
+func TestEvaluateQualityGateMarksUnverifiedCompilerFallback(t *testing.T) {
+	cfg := config.Default("/repo")
+	cfg.Acceptance.Commands = nil
+	quality := evaluateQualityGate(
+		request.Detail{Goal: "ship", Notes: []string{"compiler unavailable: codex failed"}},
+		cfg,
+		Status{},
+		config.PhaseConfig{Name: "acceptance"},
+		FinalResult{TaskState: "done", SummaryMD: "Acceptance skipped"},
+		"# handoff\n\n## Latest Phase\nacceptance: skipped\n- confidence: `medium`\n\n## Open Items\n- none\n\n## Risks\n- none stated\n",
+		router.Decision{Decision: "done"},
+	)
+	if quality.Completion != "done_unverified" || quality.VerificationLevel != "none" || quality.Confidence != "medium" {
+		t.Fatalf("quality = %+v", quality)
+	}
+	if len(qualityWarnings(quality)) != 1 {
+		t.Fatalf("expected quality warning for %+v", quality)
+	}
+}
+
+func TestEvaluateQualityGateMarksRiskyCompletion(t *testing.T) {
+	cfg := config.Default("/repo")
+	cfg.Acceptance.Commands = []string{"go test ./..."}
+	quality := evaluateQualityGate(
+		request.Detail{Goal: "ship", DoneWhen: []string{"tests pass"}},
+		cfg,
+		Status{Warnings: []string{"router fallback after review: provider failed"}},
+		config.PhaseConfig{Name: "acceptance"},
+		FinalResult{TaskState: "done", SummaryMD: "Acceptance passed"},
+		"# handoff\n\n## Latest Phase\nacceptance: passed\n- confidence: `low`\n\n## Open Items\n- release note needs review\n\n## Risks\n- manual smoke not run\n",
+		router.Decision{Decision: "done"},
+	)
+	if quality.Completion != "done_with_risks" || quality.VerificationLevel != "strong" || quality.Confidence != "low" {
+		t.Fatalf("quality = %+v", quality)
+	}
+	if len(quality.OpenItems) != 1 || len(quality.Risks) != 1 {
+		t.Fatalf("quality = %+v", quality)
 	}
 }
 
@@ -1393,6 +1684,27 @@ func TestMaterializeArtifactsRecreatesPhaseDir(t *testing.T) {
 	}
 }
 
+func TestMaterializeArtifactsRejectsUnsafeNames(t *testing.T) {
+	for _, name := range []string{"../implement.md", "nested/implement.md", `nested\implement.md`, ".."} {
+		t.Run(name, func(t *testing.T) {
+			_, err := materializeArtifacts(t.TempDir(), "implement.md", map[string]string{name: "summary\n"})
+			if err == nil {
+				t.Fatal("expected unsafe artifact name error")
+			}
+		})
+	}
+}
+
+func TestMaterializeArtifactsRejectsTrimmedNameCollisions(t *testing.T) {
+	_, err := materializeArtifacts(t.TempDir(), "implement.md", map[string]string{
+		"implement.md":  "summary\n",
+		" implement.md": "other\n",
+	})
+	if err == nil {
+		t.Fatal("expected duplicate artifact name error")
+	}
+}
+
 func TestRunPhaseRecreatesOutputDirBeforeMaterializingArtifacts(t *testing.T) {
 	root := t.TempDir()
 	phaseDir := filepath.Join(root, ".orxtr2", "current", "phases", "02-implement")
@@ -1492,6 +1804,25 @@ func TestGitBoundedDiffIncludesUntrackedSnippets(t *testing.T) {
 	for _, want := range []string{"untracked notes.txt", "hello from untracked file"} {
 		if !strings.Contains(diff, want) {
 			t.Fatalf("diff missing %q:\n%s", want, diff)
+		}
+	}
+}
+
+func TestGitContextSkipsRuntimeArtifacts(t *testing.T) {
+	root := initGitRepo(t)
+	if err := os.MkdirAll(filepath.Join(root, ".orxtr2", "current", "phases", "01-plan"), 0o755); err != nil {
+		t.Fatalf("MkdirAll(.orxtr2): %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, ".orxtr", "current"), 0o755); err != nil {
+		t.Fatalf("MkdirAll(.orxtr): %v", err)
+	}
+	writeFile(t, filepath.Join(root, ".orxtr2", "current", "phases", "01-plan", "large.md"), strings.Repeat("x", 9000))
+	writeFile(t, filepath.Join(root, ".orxtr", "current", "legacy.md"), "legacy runtime artifact\n")
+	diff := gitBoundedDiff(context.Background(), root, 4096)
+	stat := gitDiffStat(context.Background(), root)
+	for _, text := range []string{diff, stat} {
+		if strings.Contains(text, ".orxtr") || strings.Contains(text, strings.Repeat("x", 100)) {
+			t.Fatalf("runtime artifacts should be excluded from git context:\n%s", text)
 		}
 	}
 }
@@ -1974,6 +2305,9 @@ type blockingPhaseBroker struct {
 func (b *blockingPhaseBroker) Check(context.Context, string) error { return nil }
 
 func (b *blockingPhaseBroker) Run(_ context.Context, call model.Call) (json.RawMessage, error) {
+	if isHandoffCall(call) {
+		return handoffRaw(), nil
+	}
 	if strings.Contains(call.SchemaJSON, `"decision"`) {
 		b.routerCalls++
 		if b.routerCalls == 1 {
@@ -1996,6 +2330,9 @@ func (b *contextAwareBlockingBroker) Run(ctx context.Context, call model.Call) (
 	if strings.Contains(call.SchemaJSON, `"done_when"`) {
 		return json.RawMessage(`{"goal":"goal","tasks":["task"],"done_when":["done"],"notes":[]}`), nil
 	}
+	if isHandoffCall(call) {
+		return handoffRaw(), nil
+	}
 	if strings.Contains(call.SchemaJSON, `"decision"`) {
 		return json.RawMessage(`{"decision":"done","next_phase":"","reason":"complete","questions":[]}`), nil
 	}
@@ -2004,19 +2341,14 @@ func (b *contextAwareBlockingBroker) Run(ctx context.Context, call model.Call) (
 	return nil, ctx.Err()
 }
 
-type compilerErrorBroker struct{}
-
-func (c *compilerErrorBroker) Check(context.Context, string) error { return nil }
-
-func (c *compilerErrorBroker) Run(context.Context, model.Call) (json.RawMessage, error) {
-	return nil, errors.New("compiler failed")
-}
-
 type phaseErrorBroker struct{}
 
 func (p *phaseErrorBroker) Check(context.Context, string) error { return nil }
 
 func (p *phaseErrorBroker) Run(_ context.Context, call model.Call) (json.RawMessage, error) {
+	if isHandoffCall(call) {
+		return handoffRaw(), nil
+	}
 	if strings.Contains(call.SchemaJSON, `"decision"`) {
 		return json.RawMessage(`{"decision":"done","next_phase":"","reason":"complete","questions":[]}`), nil
 	}
@@ -2037,6 +2369,9 @@ func (d *diagnosticPhaseBroker) Run(_ context.Context, call model.Call) (json.Ra
 	if strings.Contains(call.SchemaJSON, `"done_when"`) {
 		return json.RawMessage(`{"goal":"goal","tasks":["task"],"done_when":["tests pass"],"notes":[]}`), nil
 	}
+	if isHandoffCall(call) {
+		return handoffRaw(), nil
+	}
 	if strings.Contains(call.SchemaJSON, `"decision"`) {
 		return json.RawMessage(`{"decision":"done","next_phase":"","reason":"complete","questions":[]}`), nil
 	}
@@ -2054,6 +2389,9 @@ type warningBroker struct {
 func (w *warningBroker) Check(context.Context, string) error { return nil }
 
 func (w *warningBroker) Run(_ context.Context, call model.Call) (json.RawMessage, error) {
+	if isHandoffCall(call) {
+		return handoffRaw(), nil
+	}
 	if strings.Contains(call.SchemaJSON, `"decision"`) {
 		w.routerCalls++
 		return json.RawMessage(`{"decision":"done","next_phase":"","reason":"complete","questions":[]}`), nil
@@ -2083,6 +2421,9 @@ type acceptanceRetryBroker struct {
 func (a *acceptanceRetryBroker) Check(context.Context, string) error { return nil }
 
 func (a *acceptanceRetryBroker) Run(_ context.Context, call model.Call) (json.RawMessage, error) {
+	if isHandoffCall(call) {
+		return handoffRaw(), nil
+	}
 	if strings.Contains(call.SchemaJSON, `"decision"`) {
 		a.routerCalls++
 		return nil, errors.New("router unavailable")
@@ -2124,6 +2465,9 @@ func (r *reReviewBroker) Run(_ context.Context, call model.Call) (json.RawMessag
 	if strings.Contains(call.SchemaJSON, `"done_when"`) {
 		return json.RawMessage(`{"goal":"goal","tasks":["task"],"done_when":["fixed.txt exists"],"notes":[]}`), nil
 	}
+	if isHandoffCall(call) {
+		return handoffRaw(), nil
+	}
 	if strings.Contains(call.SchemaJSON, `"decision"`) {
 		return nil, errors.New("router should not be needed")
 	}
@@ -2164,6 +2508,9 @@ func (s *semanticRetryBroker) Check(context.Context, string) error { return nil 
 func (s *semanticRetryBroker) Run(_ context.Context, call model.Call) (json.RawMessage, error) {
 	if strings.Contains(call.SchemaJSON, `"done_when"`) {
 		return json.RawMessage(`{"goal":"goal","tasks":["task"],"done_when":["fixed.txt exists"],"notes":[]}`), nil
+	}
+	if isHandoffCall(call) {
+		return handoffRaw(), nil
 	}
 	if strings.Contains(call.SchemaJSON, `"decision"`) {
 		return nil, errors.New("router should not be needed")
