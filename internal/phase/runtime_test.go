@@ -17,6 +17,7 @@ import (
 	"github.com/mssoftjp/orxtr2/internal/model"
 	"github.com/mssoftjp/orxtr2/internal/provider"
 	"github.com/mssoftjp/orxtr2/internal/request"
+	"github.com/mssoftjp/orxtr2/internal/router"
 	"github.com/mssoftjp/orxtr2/internal/runctx"
 	"github.com/mssoftjp/orxtr2/internal/workspace"
 )
@@ -1066,6 +1067,66 @@ func TestBuildAIHandoffSkipsCompileWhenDisabled(t *testing.T) {
 	}
 	if !strings.Contains(body, "acceptance done") {
 		t.Fatalf("fallback handoff = %s", body)
+	}
+}
+
+func TestEvaluateQualityGateMarksVerifiedCompletion(t *testing.T) {
+	cfg := config.Default("/repo")
+	cfg.Acceptance.Commands = []string{"go test ./..."}
+	quality := evaluateQualityGate(
+		request.Detail{Goal: "ship", DoneWhen: []string{"tests pass"}},
+		cfg,
+		Status{},
+		config.PhaseConfig{Name: "acceptance"},
+		FinalResult{TaskState: "done", SummaryMD: "Acceptance passed"},
+		"# handoff\n\n## Latest Phase\nacceptance: passed\n- confidence: `high`\n\n## Open Items\n- none\n\n## Risks\n- none stated\n",
+		router.Decision{Decision: "done"},
+	)
+	if quality.Completion != "done_verified" || quality.VerificationLevel != "strong" || quality.Confidence != "high" {
+		t.Fatalf("quality = %+v", quality)
+	}
+	if warnings := qualityWarnings(quality); len(warnings) != 0 {
+		t.Fatalf("warnings = %#v", warnings)
+	}
+}
+
+func TestEvaluateQualityGateMarksUnverifiedCompilerFallback(t *testing.T) {
+	cfg := config.Default("/repo")
+	cfg.Acceptance.Commands = nil
+	quality := evaluateQualityGate(
+		request.Detail{Goal: "ship", Notes: []string{"compiler unavailable: codex failed"}},
+		cfg,
+		Status{},
+		config.PhaseConfig{Name: "acceptance"},
+		FinalResult{TaskState: "done", SummaryMD: "Acceptance skipped"},
+		"# handoff\n\n## Latest Phase\nacceptance: skipped\n- confidence: `medium`\n\n## Open Items\n- none\n\n## Risks\n- none stated\n",
+		router.Decision{Decision: "done"},
+	)
+	if quality.Completion != "done_unverified" || quality.VerificationLevel != "none" || quality.Confidence != "medium" {
+		t.Fatalf("quality = %+v", quality)
+	}
+	if len(qualityWarnings(quality)) != 1 {
+		t.Fatalf("expected quality warning for %+v", quality)
+	}
+}
+
+func TestEvaluateQualityGateMarksRiskyCompletion(t *testing.T) {
+	cfg := config.Default("/repo")
+	cfg.Acceptance.Commands = []string{"go test ./..."}
+	quality := evaluateQualityGate(
+		request.Detail{Goal: "ship", DoneWhen: []string{"tests pass"}},
+		cfg,
+		Status{Warnings: []string{"router fallback after review: provider failed"}},
+		config.PhaseConfig{Name: "acceptance"},
+		FinalResult{TaskState: "done", SummaryMD: "Acceptance passed"},
+		"# handoff\n\n## Latest Phase\nacceptance: passed\n- confidence: `low`\n\n## Open Items\n- release note needs review\n\n## Risks\n- manual smoke not run\n",
+		router.Decision{Decision: "done"},
+	)
+	if quality.Completion != "done_with_risks" || quality.VerificationLevel != "strong" || quality.Confidence != "low" {
+		t.Fatalf("quality = %+v", quality)
+	}
+	if len(quality.OpenItems) != 1 || len(quality.Risks) != 1 {
+		t.Fatalf("quality = %+v", quality)
 	}
 }
 

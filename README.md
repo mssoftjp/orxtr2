@@ -202,6 +202,15 @@ Stable JSON surfaces:
 - `show router --json` always includes `version`, `path`, and `router.present`, plus routing details when a decision exists
 - `current_run.run_state` may be `running`, `interrupted`, or `finished`
 
+Finished runs also include a deterministic quality gate under `current_run.quality`. `task_state=done` remains the compatibility signal, while `quality.completion` explains how strong that completion is:
+
+- `done_verified`: done_when criteria were present, acceptance commands passed, and no quality risks remained
+- `done_unverified`: the run completed, but completion evidence was weak or acceptance coverage was missing
+- `done_with_risks`: the run completed with open items, risks, low handoff confidence, or runtime fallbacks
+- `not_done`: the run ended before a completed outcome
+
+Non-verified completions are also surfaced as `quality gate:` warnings so plain `orxtr2 run` output does not hide weak evidence.
+
 After each completed phase, `orxtr2` asks the router model to compile an AI handoff under `.orxtr2/current/context/handoff.md`. The handoff translates the raw phase result, generated artifacts, and working-tree evidence into a concise bridge for the next phase: completed work, evidence, changed files, open items, risks, confidence, and the next phase's focus. If handoff generation fails, `orxtr2` falls back to a deterministic handoff so the run can keep moving.
 
 Non-plan phases read that handoff first, then use prior artifacts and structured results as evidence. The latest `plan.md` still stays available to every downstream phase. Inspect and review phases may also receive narrowly scoped structured context, such as prior verification criteria or review issues, when it is needed for validation or fixing.

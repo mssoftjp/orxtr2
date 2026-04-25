@@ -269,6 +269,9 @@ func (a App) runShow(args []string, stdout, stderr io.Writer) int {
 		}
 		writef(stdout, "state: %s\n", report.CurrentRun.RunState)
 		writef(stdout, "task_state: %s\n", firstOrNone(report.CurrentRun.TaskState))
+		if report.CurrentRun.Quality != nil {
+			writef(stdout, "quality: %s verification=%s confidence=%s\n", report.CurrentRun.Quality.Completion, report.CurrentRun.Quality.VerificationLevel, report.CurrentRun.Quality.Confidence)
+		}
 		writef(stdout, "phase: %s (%d/%d)\n", firstOrNone(report.CurrentRun.CurrentPhase), report.CurrentRun.PhaseIndex, report.CurrentRun.TotalPhases)
 		if len(report.CurrentRun.PhaseRuns) > 0 {
 			writef(stdout, "phase_runs: %s\n", formatPhaseRuns(report.CurrentRun.PhaseRuns))
@@ -622,24 +625,25 @@ type configSourceView struct {
 }
 
 type currentRunView struct {
-	Present         bool           `json:"present"`
-	StatusPath      string         `json:"status_path"`
-	RunState        string         `json:"run_state"`
-	TaskState       string         `json:"task_state"`
-	CurrentPhase    string         `json:"current_phase"`
-	PhaseIndex      int            `json:"phase_index"`
-	TotalPhases     int            `json:"total_phases"`
-	ExecutionRoot   string         `json:"execution_root"`
-	StartedAt       string         `json:"started_at"`
-	UpdatedAt       string         `json:"updated_at"`
-	FinishedAt      string         `json:"finished_at"`
-	LastPhaseDir    string         `json:"last_phase_dir"`
-	LastResultPath  string         `json:"last_result_path"`
-	LastRouterPath  string         `json:"last_router_path"`
-	Summary         string         `json:"summary"`
-	Warnings        []string       `json:"warnings"`
-	PhaseRuns       map[string]int `json:"phase_runs"`
-	CompletedPhases []string       `json:"completed_phases"`
+	Present         bool               `json:"present"`
+	StatusPath      string             `json:"status_path"`
+	RunState        string             `json:"run_state"`
+	TaskState       string             `json:"task_state"`
+	Quality         *phase.QualityGate `json:"quality,omitempty"`
+	CurrentPhase    string             `json:"current_phase"`
+	PhaseIndex      int                `json:"phase_index"`
+	TotalPhases     int                `json:"total_phases"`
+	ExecutionRoot   string             `json:"execution_root"`
+	StartedAt       string             `json:"started_at"`
+	UpdatedAt       string             `json:"updated_at"`
+	FinishedAt      string             `json:"finished_at"`
+	LastPhaseDir    string             `json:"last_phase_dir"`
+	LastResultPath  string             `json:"last_result_path"`
+	LastRouterPath  string             `json:"last_router_path"`
+	Summary         string             `json:"summary"`
+	Warnings        []string           `json:"warnings"`
+	PhaseRuns       map[string]int     `json:"phase_runs"`
+	CompletedPhases []string           `json:"completed_phases"`
 }
 
 type routerView struct {
@@ -852,6 +856,7 @@ func newCurrentRunView(path string, status *phase.Status) currentRunView {
 	}
 	view.RunState = status.RunState
 	view.TaskState = status.TaskState
+	view.Quality = status.Quality
 	view.CurrentPhase = status.CurrentPhase
 	view.PhaseIndex = status.PhaseIndex
 	view.TotalPhases = status.TotalPhases

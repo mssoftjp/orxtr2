@@ -40,6 +40,16 @@ type Outcome struct {
 	NextAction string   `json:"next_action"`
 	Questions  []string `json:"questions"`
 	Warnings   []string `json:"warnings"`
+	Quality    *Quality `json:"quality,omitempty"`
+}
+
+type Quality struct {
+	Completion        string   `json:"completion"`
+	VerificationLevel string   `json:"verification_level"`
+	Confidence        string   `json:"confidence"`
+	Reasons           []string `json:"reasons"`
+	OpenItems         []string `json:"open_items,omitempty"`
+	Risks             []string `json:"risks,omitempty"`
 }
 
 type Carryover struct {

@@ -33,6 +33,7 @@ type FinalResult struct {
 	NextAction       string            `json:"next_action"`
 	Questions        []string          `json:"questions"`
 	Warnings         []string          `json:"warnings"`
+	Quality          *QualityGate      `json:"quality,omitempty"`
 	Artifacts        map[string]string `json:"artifacts,omitempty"`
 	VerifiedCriteria []CriterionCheck  `json:"verified_criteria,omitempty"`
 	Issues           []ReviewIssue     `json:"issues,omitempty"`
@@ -80,6 +81,16 @@ type Status struct {
 	LastRouterPath  string         `json:"last_router_path"`
 	Summary         string         `json:"summary"`
 	Warnings        []string       `json:"warnings"`
+	Quality         *QualityGate   `json:"quality,omitempty"`
+}
+
+type QualityGate struct {
+	Completion        string   `json:"completion"`
+	VerificationLevel string   `json:"verification_level"`
+	Confidence        string   `json:"confidence"`
+	Reasons           []string `json:"reasons"`
+	OpenItems         []string `json:"open_items,omitempty"`
+	Risks             []string `json:"risks,omitempty"`
 }
 
 type InputsRecord struct {
@@ -392,6 +403,9 @@ func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) 
 		status.LastRouterPath = routePath
 		status.UpdatedAt = r.now().Format(time.RFC3339)
 		if decision.Decision != "continue" {
+			quality := evaluateQualityGate(detail, opts.Config, status, phaseCfg, result, handoff, decision)
+			status.Quality = &quality
+			status.Warnings = append(status.Warnings, qualityWarnings(quality)...)
 			status.RunState = "finished"
 			status.TaskState = decision.Decision
 			status.FinishedAt = r.now().Format(time.RFC3339)
@@ -407,6 +421,7 @@ func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) 
 				NextAction: result.NextAction,
 				Questions:  questionsForFinal(decision, result),
 				Warnings:   status.Warnings,
+				Quality:    &quality,
 			}
 			if final.TaskState == "done" && phaseCfg.Name == "acceptance" && result.TaskState == "done" {
 				final.Questions = nil
@@ -1046,6 +1061,176 @@ func buildHandoff(detail request.Detail, phaseCfg config.PhaseConfig, result Fin
 	return strings.Join(lines, "\n") + "\n"
 }
 
+func evaluateQualityGate(detail request.Detail, cfg config.Config, status Status, terminalPhase config.PhaseConfig, result FinalResult, handoff string, decision router.Decision) QualityGate {
+	quality := QualityGate{
+		Completion:        "not_done",
+		VerificationLevel: "none",
+		Confidence:        "low",
+		Reasons:           []string{},
+	}
+	if decision.Decision != "done" {
+		quality.Reasons = append(quality.Reasons, "run ended with task_state "+firstNonEmpty(decision.Decision, result.TaskState, "unknown"))
+		return quality
+	}
+
+	hasDoneWhen := len(detail.DoneWhen) > 0
+	hasAcceptanceCommands := len(cfg.Acceptance.Commands) > 0
+	finishedAcceptance := terminalPhase.Name == "acceptance" && result.TaskState == "done"
+	compilerFallback := detailHasCompilerFallback(detail)
+	openItems := significantHandoffItems(handoffSectionItems(handoff, "Open Items"))
+	risks := significantHandoffItems(handoffSectionItems(handoff, "Risks"))
+	handoffConfidence := handoffConfidence(handoff)
+	hasQualityWarnings := hasWarningsWithAnyPrefix(status.Warnings,
+		"ai handoff fallback",
+		"router fallback",
+		"phase ",
+		"quality gate:",
+	)
+
+	switch {
+	case finishedAcceptance && hasAcceptanceCommands && hasDoneWhen:
+		quality.VerificationLevel = "strong"
+		quality.Reasons = append(quality.Reasons, "done_when criteria were present and acceptance commands passed")
+	case finishedAcceptance && hasAcceptanceCommands:
+		quality.VerificationLevel = "medium"
+		quality.Reasons = append(quality.Reasons, "acceptance commands passed, but done_when criteria were not provided")
+	case hasDoneWhen:
+		quality.VerificationLevel = "weak"
+		quality.Reasons = append(quality.Reasons, "done_when criteria were present, but no automatic acceptance transcript proved the final state")
+	default:
+		quality.VerificationLevel = "none"
+		quality.Reasons = append(quality.Reasons, "no done_when criteria were available for final verification")
+	}
+	if !finishedAcceptance {
+		quality.Reasons = append(quality.Reasons, "run did not finish through the acceptance phase")
+	}
+	if !hasAcceptanceCommands {
+		quality.Reasons = append(quality.Reasons, "acceptance commands were not configured")
+	}
+	if compilerFallback {
+		quality.Reasons = append(quality.Reasons, "request compiler fallback was used")
+	}
+	if len(openItems) > 0 {
+		quality.OpenItems = openItems
+		quality.Reasons = append(quality.Reasons, "handoff still lists open items")
+	}
+	if len(risks) > 0 {
+		quality.Risks = risks
+		quality.Reasons = append(quality.Reasons, "handoff still lists risks")
+	}
+	if handoffConfidence == "low" {
+		quality.Reasons = append(quality.Reasons, "latest handoff confidence is low")
+	}
+	if hasQualityWarnings {
+		quality.Reasons = append(quality.Reasons, "runtime warnings may affect confidence")
+	}
+
+	switch {
+	case quality.VerificationLevel == "strong" && !compilerFallback && len(openItems) == 0 && len(risks) == 0 && handoffConfidence != "low" && !hasQualityWarnings:
+		quality.Completion = "done_verified"
+		quality.Confidence = "high"
+	case len(openItems) > 0 || len(risks) > 0 || handoffConfidence == "low" || hasQualityWarnings:
+		quality.Completion = "done_with_risks"
+		quality.Confidence = "low"
+	default:
+		quality.Completion = "done_unverified"
+		quality.Confidence = "medium"
+	}
+	quality.Reasons = dedupe(quality.Reasons)
+	return quality
+}
+
+func qualityWarnings(quality QualityGate) []string {
+	if quality.Completion == "" || quality.Completion == "done_verified" {
+		return nil
+	}
+	return []string{fmt.Sprintf("quality gate: completion=%s verification_level=%s confidence=%s", quality.Completion, quality.VerificationLevel, quality.Confidence)}
+}
+
+func detailHasCompilerFallback(detail request.Detail) bool {
+	for _, note := range detail.Notes {
+		if strings.HasPrefix(strings.TrimSpace(note), "compiler unavailable:") {
+			return true
+		}
+	}
+	return false
+}
+
+func handoffConfidence(handoff string) string {
+	for _, line := range strings.Split(handoff, "\n") {
+		line = strings.ToLower(strings.TrimSpace(line))
+		if !strings.HasPrefix(line, "- confidence:") {
+			continue
+		}
+		line = strings.TrimPrefix(line, "- confidence:")
+		line = strings.Trim(strings.TrimSpace(line), "`")
+		switch line {
+		case "high", "medium", "low":
+			return line
+		}
+	}
+	return ""
+}
+
+func handoffSectionItems(handoff, title string) []string {
+	lines := strings.Split(handoff, "\n")
+	heading := "## " + title
+	inSection := false
+	var out []string
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "## ") {
+			inSection = trimmed == heading
+			continue
+		}
+		if !inSection {
+			continue
+		}
+		if item, ok := handoffBulletItem(trimmed); ok {
+			out = append(out, item)
+		}
+	}
+	return trimNonEmpty(out)
+}
+
+func handoffBulletItem(line string) (string, bool) {
+	trimmed := strings.TrimSpace(line)
+	switch {
+	case strings.HasPrefix(trimmed, "- "):
+		return strings.TrimSpace(trimmed[2:]), true
+	case strings.HasPrefix(trimmed, "* "):
+		return strings.TrimSpace(trimmed[2:]), true
+	default:
+		return "", false
+	}
+}
+
+func significantHandoffItems(items []string) []string {
+	var out []string
+	for _, item := range trimNonEmpty(items) {
+		normalized := strings.ToLower(strings.Join(strings.Fields(item), " "))
+		switch normalized {
+		case "none", "none stated", "no risks", "no open items":
+			continue
+		default:
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+func hasWarningsWithAnyPrefix(warnings []string, prefixes ...string) bool {
+	for _, warning := range warnings {
+		warning = strings.TrimSpace(warning)
+		for _, prefix := range prefixes {
+			if strings.HasPrefix(warning, prefix) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func readLatestHandoff(paths layout.Layout) string {
 	data, err := os.ReadFile(paths.HandoffPath)
 	if err != nil {
@@ -1408,6 +1593,7 @@ func (r Runtime) buildRunContext(ctx context.Context, paths layout.Layout, statu
 			NextAction: result.NextAction,
 			Questions:  append([]string(nil), result.Questions...),
 			Warnings:   append([]string(nil), result.Warnings...),
+			Quality:    qualityForContext(status.Quality),
 		},
 		Carryover: runctx.Carryover{
 			HandoffMD:         strings.TrimSpace(handoffMD),
@@ -1420,6 +1606,20 @@ func (r Runtime) buildRunContext(ctx context.Context, paths layout.Layout, statu
 			VerifiedCriteria:  verifiedCriteriaForContext(latestResult.VerifiedCriteria),
 		},
 	}, nil
+}
+
+func qualityForContext(quality *QualityGate) *runctx.Quality {
+	if quality == nil {
+		return nil
+	}
+	return &runctx.Quality{
+		Completion:        quality.Completion,
+		VerificationLevel: quality.VerificationLevel,
+		Confidence:        quality.Confidence,
+		Reasons:           append([]string(nil), quality.Reasons...),
+		OpenItems:         append([]string(nil), quality.OpenItems...),
+		Risks:             append([]string(nil), quality.Risks...),
+	}
 }
 
 func requestConstraints(detail request.Detail) []string {
