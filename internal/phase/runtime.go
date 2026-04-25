@@ -285,6 +285,7 @@ func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) 
 
 	nextPhase := resolvedPhases[0].Name
 	semanticRetried := map[string]bool{}
+	outcomeSignatures := map[string]string{}
 	var final FinalResult
 	for step := 1; step <= totalCap; step++ {
 		if ctx.Err() != nil {
@@ -364,6 +365,17 @@ func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) 
 		if err := activeLayout.WriteJSON(resultPath, result); err != nil {
 			return FinalResult{}, r.failRun(activeLayout, &status, "retryable_error", err)
 		}
+		loopSignature := phaseLoopSignature(phaseCfg, result, gitDiffStat(ctx, executionRoot))
+		if previous := outcomeSignatures[phaseCfg.Name]; previous != "" && previous == loopSignature {
+			warning := fmt.Sprintf("loop guard: phase %s repeated the same outcome without meaningful progress", phaseCfg.Name)
+			status.Warnings = append(status.Warnings, warning)
+			r.trace(activeLayout, &status, TraceEvent{
+				Event:   "loop_guard",
+				Phase:   phaseCfg.Name,
+				Summary: warning,
+			})
+		}
+		outcomeSignatures[phaseCfg.Name] = loopSignature
 		if semanticRetry && !semanticRetried[phaseCfg.Name] && status.PhaseRuns[phaseCfg.Name] < phaseCfg.MaxRuns {
 			semanticRetried[phaseCfg.Name] = true
 			status.Warnings = append(status.Warnings, fmt.Sprintf("phase %s: semantic validation failed; retrying (%d/%d)", phaseCfg.Name, status.PhaseRuns[phaseCfg.Name], phaseCfg.MaxRuns))
@@ -463,6 +475,11 @@ func (r Runtime) Run(ctx context.Context, opts RunOptions) (FinalResult, error) 
 			quality := evaluateQualityGate(detail, opts.Config, status, phaseCfg, result, handoff, decision)
 			status.Quality = &quality
 			status.Warnings = append(status.Warnings, qualityWarnings(quality)...)
+			if err := writeLessons(activeLayout, detail, status, quality, result); err != nil {
+				status.Warnings = append(status.Warnings, "lessons write failed: "+err.Error())
+			} else {
+				r.trace(activeLayout, &status, TraceEvent{Event: "lessons_written", Phase: phaseCfg.Name, Detail: map[string]any{"path": activeLayout.LessonsPath}})
+			}
 			r.trace(activeLayout, &status, TraceEvent{
 				Event:             "quality_gate",
 				Phase:             phaseCfg.Name,
@@ -746,6 +763,20 @@ func buildPhasePrompt(detail request.Detail, phaseCfg config.PhaseConfig, status
 	sections = append(sections, fmt.Sprintf("Required artifact: %s (return it in artifacts with this exact filename)", phaseCfg.OutputFile))
 	sections = append(sections, "Artifact rule: do not create or modify that artifact file in the workspace root; return it only via the structured artifacts field so orxtr2 can materialize it under .orxtr2/current/phases/.")
 	sections = append(sections, "Workspace hygiene: do not leave generated binaries, scratch notes, or temporary files in the repository tree. If you run build commands that would create local outputs, use a temporary output path or remove the artifact before finishing.")
+	sections = append(sections, "", "## Capability policy")
+	sections = append(sections, fmt.Sprintf("- write_files: `%t`", phaseCfg.Capabilities.WriteFiles))
+	sections = append(sections, fmt.Sprintf("- network: `%t`", phaseCfg.Capabilities.Network))
+	if len(phaseCfg.Capabilities.Commands) == 0 {
+		sections = append(sections, "- commands: not explicitly allowlisted")
+	} else {
+		sections = append(sections, "- commands:")
+		for _, command := range phaseCfg.Capabilities.Commands {
+			sections = append(sections, "  - "+command)
+		}
+	}
+	if profile := readWorkspaceProfile(paths); profile != "" {
+		sections = append(sections, "", "## Workspace profile", profile)
+	}
 	if len(environmentContext) > 0 {
 		sections = append(sections, "", "## Environment context")
 		for _, line := range environmentContext {
@@ -1154,6 +1185,7 @@ func evaluateQualityGate(detail request.Detail, cfg config.Config, status Status
 		"router fallback",
 		"phase ",
 		"quality gate:",
+		"loop guard:",
 	)
 
 	switch {
@@ -1300,12 +1332,105 @@ func hasWarningsWithAnyPrefix(warnings []string, prefixes ...string) bool {
 	return false
 }
 
+func phaseLoopSignature(phaseCfg config.PhaseConfig, result FinalResult, gitSummary string) string {
+	parts := []string{
+		phaseCfg.Name,
+		result.TaskState,
+		result.Verdict,
+		normalizeSignatureText(gitSummary),
+	}
+	for _, criterion := range result.VerifiedCriteria {
+		parts = append(parts, normalizeSignatureText(criterion.Criterion), fmt.Sprintf("%t", criterion.Met), normalizeSignatureText(criterion.Evidence))
+	}
+	for _, issue := range result.Issues {
+		parts = append(parts, normalizeSignatureText(issue.ID), normalizeSignatureText(issue.Severity), normalizeSignatureText(issue.File), normalizeSignatureText(issue.Description))
+	}
+	return strings.Join(parts, "|")
+}
+
+func normalizeSignatureText(value string) string {
+	return strings.ToLower(strings.Join(strings.Fields(strings.TrimSpace(value)), " "))
+}
+
+func writeLessons(paths layout.Layout, detail request.Detail, status Status, quality QualityGate, result FinalResult) error {
+	lines := []string{
+		"# Lessons",
+		"",
+		"## Outcome",
+		"- completion: `" + quality.Completion + "`",
+		"- verification_level: `" + quality.VerificationLevel + "`",
+		"- confidence: `" + quality.Confidence + "`",
+		"- task_state: `" + firstNonEmpty(result.TaskState, status.TaskState, "unknown") + "`",
+	}
+	if strings.TrimSpace(detail.Goal) != "" {
+		lines = append(lines, "- goal: "+detail.Goal)
+	}
+	if len(quality.Reasons) > 0 {
+		lines = append(lines, "", "## Quality Reasons")
+		for _, reason := range quality.Reasons {
+			lines = append(lines, "- "+reason)
+		}
+	}
+	if len(quality.OpenItems) > 0 {
+		lines = append(lines, "", "## Carry Forward Open Items")
+		for _, item := range quality.OpenItems {
+			lines = append(lines, "- "+item)
+		}
+	}
+	if len(quality.Risks) > 0 {
+		lines = append(lines, "", "## Carry Forward Risks")
+		for _, risk := range quality.Risks {
+			lines = append(lines, "- "+risk)
+		}
+	}
+	if len(status.Warnings) > 0 {
+		lines = append(lines, "", "## Runtime Warnings")
+		for _, warning := range dedupe(status.Warnings) {
+			lines = append(lines, "- "+warning)
+		}
+	}
+	lines = append(lines, "", "## Next Run Hints")
+	switch quality.Completion {
+	case "done_verified":
+		lines = append(lines, "- Reuse the same acceptance shape when the request is similar.")
+	case "done_with_risks":
+		lines = append(lines, "- Start by checking the open items and risks above before making new changes.")
+	default:
+		lines = append(lines, "- Add explicit done_when criteria and acceptance commands when practical.")
+	}
+	return os.WriteFile(paths.LessonsPath, []byte(strings.TrimSpace(strings.Join(lines, "\n"))+"\n"), 0o644)
+}
+
 func readLatestHandoff(paths layout.Layout) string {
 	data, err := os.ReadFile(paths.HandoffPath)
 	if err != nil {
 		return ""
 	}
 	return truncatePromptArtifact(string(data))
+}
+
+func readWorkspaceProfile(paths layout.Layout) string {
+	workspaceRoot := filepath.Dir(paths.StoreRoot)
+	candidates := []struct {
+		label string
+		path  string
+	}{
+		{label: ".orxtr2/profile.md", path: filepath.Join(paths.StoreRoot, "profile.md")},
+		{label: "AGENTS.md", path: filepath.Join(workspaceRoot, "AGENTS.md")},
+	}
+	var sections []string
+	for _, candidate := range candidates {
+		data, err := os.ReadFile(candidate.path)
+		if err != nil {
+			continue
+		}
+		body := strings.TrimSpace(truncatePromptArtifact(string(data)))
+		if body == "" {
+			continue
+		}
+		sections = append(sections, "### "+candidate.label+"\n"+body)
+	}
+	return strings.TrimSpace(strings.Join(sections, "\n\n"))
 }
 
 func trimNonEmpty(items []string) []string {

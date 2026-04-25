@@ -5,12 +5,12 @@ This note captures implementation ideas from surveying larger agent systems such
 ## Ideas Worth Carrying Forward
 
 - Deterministic quality gate: keep `task_state=done` for compatibility, but explain whether completion is verified, unverified, or risky.
-- Trace log: write `.orxtr2/current/trace.jsonl` so each run has a compact timeline of phases, routing, fallbacks, and quality decisions.
-- Workspace profile: optionally load a short repo-local instruction file such as `.orxtr2/profile.md` or `AGENTS.md` into prompts with size limits.
-- Lessons extraction: after a run, extract small reusable lessons about acceptance commands, repo quirks, recurring review issues, and successful fix patterns.
-- Capability policy: make phase-level capabilities explicit, even if the first version only records them rather than enforcing them.
-- Loop guard: detect repeated review issues, unchanged retries, and repeated acceptance failures before the run spends all phase budget.
-- State health check: validate `status.json`, `detail.json`, `handoff.md`, `router/latest.json`, and phase result files for corruption or mismatches.
+- Trace log: write `.orxtr2/current/trace.jsonl` so each run has a compact timeline of phases, routing, fallbacks, and quality decisions. Implemented as a JSONL run artifact.
+- Workspace profile: optionally load a short repo-local instruction file such as `.orxtr2/profile.md` or `AGENTS.md` into prompts with size limits. Implemented as prompt context.
+- Lessons extraction: after a run, extract small reusable lessons about acceptance commands, repo quirks, recurring review issues, and successful fix patterns. Implemented as a deterministic `lessons.md` run artifact.
+- Capability policy: make phase-level capabilities explicit, even if the first version only records them rather than enforcing them. Implemented in phase config and prompts.
+- Loop guard: detect repeated review issues, unchanged retries, and repeated acceptance failures before the run spends all phase budget. Implemented as a warning/trace signal for repeated phase outcomes.
+- State health check: validate `status.json`, `detail.json`, `handoff.md`, `router/latest.json`, and phase result files for corruption or mismatches. Implemented as `orxtr2 show health`.
 
 ## Things To Avoid For Now
 

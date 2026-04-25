@@ -23,19 +23,26 @@ type ModelConfig struct {
 	Effort   string `json:"effort"`
 }
 
+type CapabilityPolicy struct {
+	WriteFiles bool     `json:"write_files"`
+	Network    bool     `json:"network"`
+	Commands   []string `json:"commands,omitempty"`
+}
+
 type PhaseConfig struct {
-	Name           string       `json:"name"`
-	Kind           string       `json:"kind"`
-	Mode           string       `json:"mode"`
-	Provider       string       `json:"provider,omitempty"`
-	Model          string       `json:"model,omitempty"`
-	Effort         string       `json:"effort,omitempty"`
-	Fallback       *ModelConfig `json:"fallback,omitempty"`
-	Purpose        string       `json:"purpose"`
-	Instructions   string       `json:"instructions"`
-	OutputFile     string       `json:"output_file"`
-	MaxRuns        int          `json:"max_runs"`
-	TimeoutSeconds int          `json:"timeout_seconds,omitempty"`
+	Name           string           `json:"name"`
+	Kind           string           `json:"kind"`
+	Mode           string           `json:"mode"`
+	Provider       string           `json:"provider,omitempty"`
+	Model          string           `json:"model,omitempty"`
+	Effort         string           `json:"effort,omitempty"`
+	Fallback       *ModelConfig     `json:"fallback,omitempty"`
+	Purpose        string           `json:"purpose"`
+	Instructions   string           `json:"instructions"`
+	OutputFile     string           `json:"output_file"`
+	MaxRuns        int              `json:"max_runs"`
+	TimeoutSeconds int              `json:"timeout_seconds,omitempty"`
+	Capabilities   CapabilityPolicy `json:"capabilities,omitempty"`
 }
 
 type WorktreeConfig struct {
@@ -114,14 +121,14 @@ func (a *AcceptanceConfig) UnmarshalJSON(data []byte) error {
 func defaultPhases() []PhaseConfig {
 	inspectInstructions := "Compare the output of the prior phase against the plan checklist and any outstanding review issues. For each plan item (P-1, P-2, ...) or review issue (R-1, R-2, ...) not yet addressed: verify or fix it directly. If a gap requires code changes, make them. Never return blocked or needs_input - always produce output and move forward. In your summary, list what you supplemented and what was already covered."
 	return []PhaseConfig{
-		{Name: "plan", Kind: "agent", Mode: "inspect", Provider: "claude", Model: "claude-opus-4-6", Effort: "high", Fallback: &ModelConfig{Provider: "codex", Model: "gpt-5.4", Effort: "high"}, Purpose: "Shape the approach and produce a verifiable checklist", Instructions: "Analyze the request, codebase structure, constraints, and verification needs. Produce a plan with these required sections:\n## Checklist - numbered items (P-1, P-2, ...) covering every deliverable and verification need. Later phases will verify against these IDs.\n## Target files - files to create or modify, with rationale for each.\n## Verification - how to confirm each checklist item is done (test, build, manual check, etc.).\n## Risks - assumptions or ambiguities that could derail implementation.", OutputFile: "plan.md", MaxRuns: 1},
-		{Name: "implement", Kind: "agent", Mode: "mutate", Provider: "codex", Model: "gpt-5.4", Effort: "medium", Purpose: "Implement the change", Instructions: "Follow the plan artifact. For each checklist item (P-1, P-2, ...), implement the change and note which items you addressed in your summary. If you deviate from the plan, explain why. Do not skip checklist items silently. Update tests to cover the changes.", OutputFile: "implement.md", MaxRuns: 3},
-		{Name: "check", Kind: "agent", Mode: "inspect", Provider: "codex", Model: "gpt-5.4-mini", Effort: "medium", Purpose: "Lightweight verification against plan", Instructions: "Verify the implementation against the plan checklist. For each checklist item (P-1, P-2, ...), confirm: (1) the change exists in the working tree, (2) no obvious defect (compilation error, syntax error, broken import), (3) tests cover the change if the plan requires it. Report each item individually in verified_criteria. Do not assess code quality or design - that is the review phase's job.", OutputFile: "check.md", MaxRuns: 2},
-		{Name: "inspect", Kind: "agent", Mode: "mutate", Provider: "codex", Model: "gpt-5.4-mini", Effort: "medium", Purpose: "Supplement gaps left by the prior phase", Instructions: inspectInstructions, OutputFile: "inspect.md", MaxRuns: 1},
-		{Name: "review", Kind: "agent", Mode: "inspect", Provider: "claude", Model: "claude-opus-4-6", Effort: "high", Fallback: &ModelConfig{Provider: "codex", Model: "gpt-5.4", Effort: "high"}, Purpose: "Review for correctness, completeness, and risk", Instructions: "Review the implementation for correctness, completeness, and risk. (1) Verify against plan checklist items - flag any that are unaddressed or incorrectly implemented. (2) Check for bugs, regressions, edge cases, and missing error handling. (3) Check test coverage against the plan's verification section. For each issue, assign a stable ID (R-1, R-2, ...), severity, file location, and description. Focus on what is wrong or missing, not style preferences. If you cannot execute tests, state what you verified by reading and what remains unverified.", OutputFile: "review.md", MaxRuns: 2},
-		{Name: "fix", Kind: "agent", Mode: "mutate", Provider: "codex", Model: "gpt-5.4", Effort: "medium", Purpose: "Address review findings", Instructions: "Address every issue from the prior review phase. For each issue ID (R-1, R-2, ...), either fix it and explain the change, or explain why it is not actionable (false positive, out of scope, etc.). Every issue ID must appear in addressed_issues - none may be silently skipped. After fixing, run available verification (tests, build) to confirm no regressions.", OutputFile: "fix.md", MaxRuns: 2},
-		{Name: "inspect2", Kind: "agent", Mode: "mutate", Provider: "codex", Model: "gpt-5.4-mini", Effort: "medium", Purpose: "Supplement gaps left by the prior phase", Instructions: inspectInstructions, OutputFile: "inspect2.md", MaxRuns: 1},
-		{Name: "acceptance", Kind: "command", Mode: "command", Purpose: "Run acceptance commands", Instructions: "Run the configured acceptance commands in the execution root.", OutputFile: "acceptance.md", MaxRuns: 2},
+		{Name: "plan", Kind: "agent", Mode: "inspect", Provider: "claude", Model: "claude-opus-4-6", Effort: "high", Fallback: &ModelConfig{Provider: "codex", Model: "gpt-5.4", Effort: "high"}, Purpose: "Shape the approach and produce a verifiable checklist", Instructions: "Analyze the request, codebase structure, constraints, and verification needs. Produce a plan with these required sections:\n## Checklist - numbered items (P-1, P-2, ...) covering every deliverable and verification need. Later phases will verify against these IDs.\n## Target files - files to create or modify, with rationale for each.\n## Verification - how to confirm each checklist item is done (test, build, manual check, etc.).\n## Risks - assumptions or ambiguities that could derail implementation.", OutputFile: "plan.md", MaxRuns: 1, Capabilities: CapabilityPolicy{WriteFiles: false, Network: false}},
+		{Name: "implement", Kind: "agent", Mode: "mutate", Provider: "codex", Model: "gpt-5.4", Effort: "medium", Purpose: "Implement the change", Instructions: "Follow the plan artifact. For each checklist item (P-1, P-2, ...), implement the change and note which items you addressed in your summary. If you deviate from the plan, explain why. Do not skip checklist items silently. Update tests to cover the changes.", OutputFile: "implement.md", MaxRuns: 3, Capabilities: CapabilityPolicy{WriteFiles: true, Network: false}},
+		{Name: "check", Kind: "agent", Mode: "inspect", Provider: "codex", Model: "gpt-5.4-mini", Effort: "medium", Purpose: "Lightweight verification against plan", Instructions: "Verify the implementation against the plan checklist. For each checklist item (P-1, P-2, ...), confirm: (1) the change exists in the working tree, (2) no obvious defect (compilation error, syntax error, broken import), (3) tests cover the change if the plan requires it. Report each item individually in verified_criteria. Do not assess code quality or design - that is the review phase's job.", OutputFile: "check.md", MaxRuns: 2, Capabilities: CapabilityPolicy{WriteFiles: false, Network: false}},
+		{Name: "inspect", Kind: "agent", Mode: "mutate", Provider: "codex", Model: "gpt-5.4-mini", Effort: "medium", Purpose: "Supplement gaps left by the prior phase", Instructions: inspectInstructions, OutputFile: "inspect.md", MaxRuns: 1, Capabilities: CapabilityPolicy{WriteFiles: true, Network: false}},
+		{Name: "review", Kind: "agent", Mode: "inspect", Provider: "claude", Model: "claude-opus-4-6", Effort: "high", Fallback: &ModelConfig{Provider: "codex", Model: "gpt-5.4", Effort: "high"}, Purpose: "Review for correctness, completeness, and risk", Instructions: "Review the implementation for correctness, completeness, and risk. (1) Verify against plan checklist items - flag any that are unaddressed or incorrectly implemented. (2) Check for bugs, regressions, edge cases, and missing error handling. (3) Check test coverage against the plan's verification section. For each issue, assign a stable ID (R-1, R-2, ...), severity, file location, and description. Focus on what is wrong or missing, not style preferences. If you cannot execute tests, state what you verified by reading and what remains unverified.", OutputFile: "review.md", MaxRuns: 2, Capabilities: CapabilityPolicy{WriteFiles: false, Network: false}},
+		{Name: "fix", Kind: "agent", Mode: "mutate", Provider: "codex", Model: "gpt-5.4", Effort: "medium", Purpose: "Address review findings", Instructions: "Address every issue from the prior review phase. For each issue ID (R-1, R-2, ...), either fix it and explain the change, or explain why it is not actionable (false positive, out of scope, etc.). Every issue ID must appear in addressed_issues - none may be silently skipped. After fixing, run available verification (tests, build) to confirm no regressions.", OutputFile: "fix.md", MaxRuns: 2, Capabilities: CapabilityPolicy{WriteFiles: true, Network: false}},
+		{Name: "inspect2", Kind: "agent", Mode: "mutate", Provider: "codex", Model: "gpt-5.4-mini", Effort: "medium", Purpose: "Supplement gaps left by the prior phase", Instructions: inspectInstructions, OutputFile: "inspect2.md", MaxRuns: 1, Capabilities: CapabilityPolicy{WriteFiles: true, Network: false}},
+		{Name: "acceptance", Kind: "command", Mode: "command", Purpose: "Run acceptance commands", Instructions: "Run the configured acceptance commands in the execution root.", OutputFile: "acceptance.md", MaxRuns: 2, Capabilities: CapabilityPolicy{WriteFiles: false, Network: false}},
 	}
 }
 
@@ -361,8 +368,15 @@ func ResolvePhases(cfg Config) []PhaseConfig {
 		if phases[i].Fallback != nil && strings.TrimSpace(phases[i].Fallback.Provider) == "" {
 			phases[i].Fallback.Provider = cfg.DefaultProvider
 		}
+		if capabilityPolicyEmpty(phases[i].Capabilities) && phases[i].Mode == "mutate" {
+			phases[i].Capabilities.WriteFiles = true
+		}
 	}
 	return phases
+}
+
+func capabilityPolicyEmpty(policy CapabilityPolicy) bool {
+	return !policy.WriteFiles && !policy.Network && len(policy.Commands) == 0
 }
 
 func applyDefaults(cfg *Config, workspaceRoot string) {
@@ -403,6 +417,11 @@ func applyDefaults(cfg *Config, workspaceRoot string) {
 	}
 	if len(cfg.Phases) == 0 {
 		cfg.Phases = def.Phases
+	}
+	for i := range cfg.Phases {
+		if capabilityPolicyEmpty(cfg.Phases[i].Capabilities) && cfg.Phases[i].Mode == "mutate" {
+			cfg.Phases[i].Capabilities.WriteFiles = true
+		}
 	}
 }
 

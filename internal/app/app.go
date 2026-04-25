@@ -324,6 +324,23 @@ func (a App) runShow(args []string, stdout, stderr io.Writer) int {
 		}
 		writef(stdout, "path: %s\n", l.LatestRouterPath)
 		return 0
+	case "health":
+		report := newHealthReport(l)
+		if *jsonOut {
+			return writeJSON(stdout, stderr, report)
+		}
+		writef(stdout, "status: %s\n", report.Status)
+		for _, check := range report.Checks {
+			line := fmt.Sprintf("%s: %s", check.Name, check.Status)
+			if strings.TrimSpace(check.Path) != "" {
+				line += " " + check.Path
+			}
+			if strings.TrimSpace(check.Error) != "" {
+				line += " error=" + check.Error
+			}
+			writeln(stdout, line)
+		}
+		return 0
 	case "phase":
 		rest := fs.Args()
 		if len(rest) < 1 {
@@ -689,6 +706,19 @@ type statusReport struct {
 	Backup        layout.BackupState `json:"backup"`
 }
 
+type healthReport struct {
+	Version int           `json:"version"`
+	Status  string        `json:"status"`
+	Checks  []healthCheck `json:"checks"`
+}
+
+type healthCheck struct {
+	Name   string `json:"name"`
+	Status string `json:"status"`
+	Path   string `json:"path,omitempty"`
+	Error  string `json:"error,omitempty"`
+}
+
 type phaseProviderView struct {
 	Phase             string              `json:"phase"`
 	Kind              string              `json:"kind"`
@@ -876,6 +906,120 @@ func newCurrentRunView(path string, status *phase.Status) currentRunView {
 	}
 	view.CompletedPhases = append(view.CompletedPhases, status.CompletedPhases...)
 	return view
+}
+
+func newHealthReport(l layout.Layout) healthReport {
+	checks := []healthCheck{
+		checkJSONFile("status", l.StatusPath, &phase.Status{}),
+		checkJSONFile("detail", l.DetailPath, &struct{}{}),
+		checkJSONFile("phase_catalog", l.PhaseCatalogPath, &[]config.PhaseConfig{}),
+		checkOptionalJSONFile("router_latest", l.LatestRouterPath, &router.Decision{}),
+		checkTextFile("handoff", l.HandoffPath),
+		checkTraceFile(l.TracePath),
+		checkOptionalTextFile("lessons", l.LessonsPath),
+	}
+	status := "ok"
+	for _, check := range checks {
+		if check.Status == "error" {
+			status = "error"
+			break
+		}
+		if check.Status == "missing" && status == "ok" {
+			status = "degraded"
+		}
+	}
+	return healthReport{Version: 1, Status: status, Checks: checks}
+}
+
+func checkJSONFile(name, path string, target any) healthCheck {
+	check := healthCheck{Name: name, Path: path}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			check.Status = "missing"
+		} else {
+			check.Status = "error"
+			check.Error = err.Error()
+		}
+		return check
+	}
+	if err := json.Unmarshal(data, target); err != nil {
+		check.Status = "error"
+		check.Error = err.Error()
+		return check
+	}
+	check.Status = "ok"
+	return check
+}
+
+func checkOptionalJSONFile(name, path string, target any) healthCheck {
+	check := checkJSONFile(name, path, target)
+	if check.Status == "missing" {
+		check.Status = "optional_missing"
+	}
+	return check
+}
+
+func checkTextFile(name, path string) healthCheck {
+	check := healthCheck{Name: name, Path: path}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			check.Status = "missing"
+		} else {
+			check.Status = "error"
+			check.Error = err.Error()
+		}
+		return check
+	}
+	if strings.TrimSpace(string(data)) == "" {
+		check.Status = "empty"
+		return check
+	}
+	check.Status = "ok"
+	return check
+}
+
+func checkOptionalTextFile(name, path string) healthCheck {
+	check := checkTextFile(name, path)
+	if check.Status == "missing" {
+		check.Status = "optional_missing"
+	}
+	return check
+}
+
+func checkTraceFile(path string) healthCheck {
+	check := healthCheck{Name: "trace", Path: path}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			check.Status = "missing"
+		} else {
+			check.Status = "error"
+			check.Error = err.Error()
+		}
+		return check
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) == 0 || strings.TrimSpace(lines[0]) == "" {
+		check.Status = "empty"
+		return check
+	}
+	for _, line := range lines {
+		var event phase.TraceEvent
+		if err := json.Unmarshal([]byte(line), &event); err != nil {
+			check.Status = "error"
+			check.Error = err.Error()
+			return check
+		}
+		if strings.TrimSpace(event.Event) == "" {
+			check.Status = "error"
+			check.Error = "trace event is missing event"
+			return check
+		}
+	}
+	check.Status = "ok"
+	return check
 }
 
 func formatPhaseRuns(runs map[string]int) string {

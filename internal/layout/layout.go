@@ -31,6 +31,7 @@ type Layout struct {
 	WorktreePath     string
 	PhaseCatalogPath string
 	TracePath        string
+	LessonsPath      string
 	HandoffPath      string
 	InputsPath       string
 	LatestRouterPath string
@@ -68,6 +69,7 @@ func buildLayout(storeRoot, currentPath, currentRoot string) Layout {
 		WorktreePath:     filepath.Join(currentRoot, "worktree.json"),
 		PhaseCatalogPath: filepath.Join(currentRoot, "phase-catalog.json"),
 		TracePath:        filepath.Join(currentRoot, "trace.jsonl"),
+		LessonsPath:      filepath.Join(currentRoot, "lessons.md"),
 		HandoffPath:      filepath.Join(contextDir, "handoff.md"),
 		InputsPath:       filepath.Join(contextDir, "inputs.json"),
 		LatestRouterPath: filepath.Join(routerDir, "latest.json"),

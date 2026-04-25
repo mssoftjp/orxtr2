@@ -158,6 +158,7 @@ func TestRuntimeRunWritesCurrentLayout(t *testing.T) {
 	for _, path := range []string{
 		filepath.Join(root, ".orxtr2", "current", "detail.json"),
 		filepath.Join(root, ".orxtr2", "current", "trace.jsonl"),
+		filepath.Join(root, ".orxtr2", "current", "lessons.md"),
 		filepath.Join(root, ".orxtr2", "current", "phases", "01-plan", "plan.md"),
 		filepath.Join(root, ".orxtr2", "current", "phases", "02-implement", "implement.md"),
 		filepath.Join(root, ".orxtr2", "current", "phases", "04-inspect", "inspect.md"),
@@ -173,7 +174,7 @@ func TestRuntimeRunWritesCurrentLayout(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadFile(trace): %v", err)
 	}
-	for _, want := range []string{`"event":"run_started"`, `"event":"phase_started"`, `"event":"phase_completed"`, `"event":"router_decision"`, `"event":"quality_gate"`} {
+	for _, want := range []string{`"event":"run_started"`, `"event":"phase_started"`, `"event":"phase_completed"`, `"event":"router_decision"`, `"event":"lessons_written"`, `"event":"quality_gate"`} {
 		if !strings.Contains(string(traceBody), want) {
 			t.Fatalf("trace missing %q:\n%s", want, string(traceBody))
 		}
@@ -953,6 +954,32 @@ func TestBuildPhasePromptSkipsHandoffOnFirstPhase(t *testing.T) {
 	}, Status{}, layout.New("/repo"), "", nil, nil)
 	if strings.Contains(prompt, "Handoff path:") {
 		t.Fatalf("prompt should not mention handoff on first phase:\n%s", prompt)
+	}
+}
+
+func TestBuildPhasePromptIncludesWorkspaceProfileAndCapabilities(t *testing.T) {
+	root := t.TempDir()
+	paths := layout.New(root)
+	if err := paths.EnsureRunDirs(); err != nil {
+		t.Fatalf("EnsureRunDirs: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "AGENTS.md"), []byte("Use the local test style.\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile(AGENTS): %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".orxtr2", "profile.md"), []byte("Prefer temporary build outputs.\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile(profile): %v", err)
+	}
+	prompt := buildPhasePrompt(request.Detail{RawRequest: "ship it"}, config.PhaseConfig{
+		Name:         "implement",
+		Purpose:      "Implement",
+		Instructions: "Do it",
+		OutputFile:   "implement.md",
+		Capabilities: config.CapabilityPolicy{WriteFiles: true, Network: false, Commands: []string{"go test ./..."}},
+	}, Status{}, paths, "", nil, nil)
+	for _, want := range []string{"## Capability policy", "write_files: `true`", "go test ./...", "## Workspace profile", "Prefer temporary build outputs.", "Use the local test style."} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("prompt missing %q:\n%s", want, prompt)
+		}
 	}
 }
 

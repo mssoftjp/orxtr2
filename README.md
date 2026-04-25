@@ -93,6 +93,7 @@ Core commands:
 ./orxtr2 show detail
 ./orxtr2 show config
 ./orxtr2 show router --json
+./orxtr2 show health --json
 ./orxtr2 show phase review
 ```
 
@@ -134,6 +135,7 @@ Each workspace allows one active `orxtr2 run` at a time. Use a separate clone if
       detail.json
       status.json
       trace.jsonl
+      lessons.md
       worktree.json
       phase-catalog.json
       context/
@@ -213,6 +215,12 @@ Finished runs also include a deterministic quality gate under `current_run.quali
 Non-verified completions are also surfaced as `quality gate:` warnings so plain `orxtr2 run` output does not hide weak evidence.
 
 Each run also writes `.orxtr2/current/trace.jsonl`, a compact event log for run start, phase start/completion, router decisions, and quality-gate outcomes. Trace write failures are warnings only; they do not block the main run.
+
+Finished runs also write `.orxtr2/current/lessons.md`, a compact deterministic note that carries forward quality reasons, open items, risks, runtime warnings, and next-run hints. `orxtr2 show health` validates the current run's status, detail, phase catalog, router decision, handoff, trace, and lessons artifacts.
+
+Repo-local context can be provided through `.orxtr2/profile.md` and `AGENTS.md`. Both are added to phase prompts with truncation so workspace-specific conventions can guide the run without turning old artifacts into an unbounded context chain.
+
+Each phase records a lightweight capability policy (`write_files`, `network`, and optional command allowlist) in config and phase prompts. The current implementation is advisory and auditable rather than a hard sandbox.
 
 After each completed phase, `orxtr2` asks the router model to compile an AI handoff under `.orxtr2/current/context/handoff.md`. The handoff translates the raw phase result, generated artifacts, and working-tree evidence into a concise bridge for the next phase: completed work, evidence, changed files, open items, risks, confidence, and the next phase's focus. If handoff generation fails, `orxtr2` falls back to a deterministic handoff so the run can keep moving.
 
