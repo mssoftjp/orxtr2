@@ -226,7 +226,7 @@ Each phase records a lightweight capability policy (`write_files`, `network`, an
 
 After each completed phase, `orxtr2` asks the router model to compile an AI handoff under `.orxtr2/current/context/handoff.md`. The handoff translates the raw phase result, generated artifacts, and working-tree evidence into a concise bridge for the next phase: completed work, evidence, changed files, open items, risks, confidence, and the next phase's focus. If handoff generation fails, `orxtr2` falls back to a deterministic handoff so the run can keep moving.
 
-Non-plan phases read that handoff first, then use prior artifacts and structured results as evidence. The latest `plan.md` still stays available to every downstream phase. Inspect and review phases may also receive narrowly scoped structured context, such as prior verification criteria or review issues, when it is needed for validation or fixing.
+Non-plan phases read that handoff first, then use prior artifacts and structured results as evidence. To keep prompts compact, raw request text is kept for planning but omitted from later phases when a structured goal/tasks/done_when summary exists, handoff Goal sections are not repeated inside phase prompts, and AI handoff/router prompts summarize generated artifact bodies by filename and size instead of embedding full content. The latest `plan.md` still stays available to every downstream phase. Inspect and review phases may also receive narrowly scoped structured context, such as prior verification criteria or review issues, when it is needed for validation or fixing.
 
 Inspect/review context includes unstaged diffs, staged diffs, and untracked-file summaries so router and verification phases see the same working-tree reality.
 

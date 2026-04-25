@@ -9,6 +9,7 @@ This note captures implementation ideas from surveying larger agent systems such
 - Workspace profile: optionally load a short repo-local instruction file such as `.orxtr2/profile.md` or `AGENTS.md` into prompts with size limits. Implemented as prompt context.
 - Lessons extraction: after a run, extract small reusable lessons about acceptance commands, repo quirks, recurring review issues, and successful fix patterns. Implemented as a deterministic `lessons.md` run artifact.
 - Capability policy: make phase-level capabilities explicit, even if the first version only records them rather than enforcing them. Implemented in phase config and prompts.
+- Prompt economy: prefer layered, task-relevant context over restating the whole run. Keep raw user text in the planning phase, pass later phases the structured goal/tasks/done_when plus a compact handoff, omit large artifact bodies from AI handoff/router prompts, and keep runtime artifacts out of git-derived context.
 - Loop guard: detect repeated review issues, unchanged retries, and repeated acceptance failures before the run spends all phase budget. Implemented as a warning/trace signal for repeated phase outcomes.
 - State health check: validate `status.json`, `detail.json`, `handoff.md`, `router/latest.json`, and phase result files for corruption or mismatches. Implemented as `orxtr2 show health`.
 

@@ -955,6 +955,11 @@ func TestBuildPhasePromptSkipsHandoffOnFirstPhase(t *testing.T) {
 	if strings.Contains(prompt, "Handoff path:") {
 		t.Fatalf("prompt should not mention handoff on first phase:\n%s", prompt)
 	}
+	for _, want := range []string{"## Raw request", "ship it"} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("plan prompt missing %q:\n%s", want, prompt)
+		}
+	}
 }
 
 func TestBuildPhasePromptIncludesWorkspaceProfileAndCapabilities(t *testing.T) {
@@ -976,7 +981,7 @@ func TestBuildPhasePromptIncludesWorkspaceProfileAndCapabilities(t *testing.T) {
 		OutputFile:   "implement.md",
 		Capabilities: config.CapabilityPolicy{WriteFiles: true, Network: false, Commands: []string{"go test ./..."}},
 	}, Status{}, paths, "", nil, nil)
-	for _, want := range []string{"## Capability policy", "write_files: `true`", "go test ./...", "## Workspace profile", "Prefer temporary build outputs.", "Use the local test style."} {
+	for _, want := range []string{"## Capability policy", "write_files=`true`", "network=`false`", "go test ./...", "## Workspace profile", "Prefer temporary build outputs.", "Use the local test style."} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("prompt missing %q:\n%s", want, prompt)
 		}
@@ -1014,16 +1019,14 @@ func TestBuildPhasePromptIncludesStructuredDetailAndDiff(t *testing.T) {
 	for _, want := range []string{
 		"## Goal",
 		"Ship the fix",
-		"Artifact rule: do not create or modify that artifact file in the workspace root",
-		"Workspace hygiene: do not leave generated binaries, scratch notes, or temporary files in the repository tree.",
+		"Required artifact: review.md (return this exact filename via structured artifacts only)",
+		"Workspace hygiene: keep generated binaries and scratch files outside the repo root.",
 		"## Tasks",
 		"- update code",
 		"## Done when",
 		"- tests pass",
 		"## Forbidden",
 		"- do not add dependencies",
-		"## Raw request",
-		"please fix it",
 		"## AI handoff from previous phase",
 		"Review the translated handoff.",
 		"## Plan artifact",
@@ -1039,6 +1042,26 @@ func TestBuildPhasePromptIncludesStructuredDetailAndDiff(t *testing.T) {
 			t.Fatalf("prompt missing %q:\n%s", want, prompt)
 		}
 	}
+	for _, unwanted := range []string{"## Raw request", "please fix it"} {
+		if strings.Contains(prompt, unwanted) {
+			t.Fatalf("prompt unexpectedly contains %q:\n%s", unwanted, prompt)
+		}
+	}
+}
+
+func TestCompactHandoffForPhasePromptDropsDuplicatedGoal(t *testing.T) {
+	handoff := "# handoff\n\n## Goal\nShip it\n\n## Latest Phase\nplan: done\n\n## Next Phase Focus\nimplement"
+	got := compactHandoffForPhasePrompt(handoff)
+	for _, unwanted := range []string{"## Goal", "Ship it"} {
+		if strings.Contains(got, unwanted) {
+			t.Fatalf("handoff prompt context should drop %q:\n%s", unwanted, got)
+		}
+	}
+	for _, want := range []string{"# handoff", "## Latest Phase", "plan: done", "## Next Phase Focus", "implement"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("handoff prompt context missing %q:\n%s", want, got)
+		}
+	}
 }
 
 func TestBuildAIHandoffUsesBrokerTranslation(t *testing.T) {
@@ -1052,6 +1075,10 @@ func TestBuildAIHandoffUsesBrokerTranslation(t *testing.T) {
 		TaskState: "done",
 		Verdict:   "partial",
 		SummaryMD: "check found weak evidence",
+		Artifacts: map[string]string{
+			"check.md": "small artifact",
+			"large.md": strings.Repeat("x", 9000),
+		},
 	}, []string{"/repo/.orxtr2/current/phases/03-check/check.md"}, "main.go | 2 ++", "/repo", true)
 	if err != nil {
 		t.Fatalf("buildHandoff: %v", err)
@@ -1073,6 +1100,14 @@ func TestBuildAIHandoffUsesBrokerTranslation(t *testing.T) {
 			t.Fatalf("handoff prompt missing %q:\n%s", want, broker.prompt)
 		}
 	}
+	for _, want := range []string{"large.md", "content omitted (9000 bytes)"} {
+		if !strings.Contains(broker.prompt, want) {
+			t.Fatalf("handoff prompt missing compact artifact marker %q:\n%s", want, broker.prompt)
+		}
+	}
+	if strings.Contains(broker.prompt, strings.Repeat("x", 9000)) {
+		t.Fatalf("handoff prompt should not include full artifact body")
+	}
 }
 
 func TestBuildAIHandoffFallsBackWhenBrokerFails(t *testing.T) {
@@ -1086,6 +1121,33 @@ func TestBuildAIHandoffFallsBackWhenBrokerFails(t *testing.T) {
 	}
 	if !strings.Contains(body, "## Latest Phase") || !strings.Contains(body, "plan done") {
 		t.Fatalf("fallback handoff = %s", body)
+	}
+}
+
+func TestCompactLatestResultForPromptOmitsArtifactBodies(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "result.json")
+	result := FinalResult{
+		TaskState: "done",
+		SummaryMD: "implementation completed",
+		Artifacts: map[string]string{
+			"large.md": strings.Repeat("x", 9000),
+		},
+	}
+	data, err := json.Marshal(result)
+	if err != nil {
+		t.Fatalf("Marshal(result): %v", err)
+	}
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatalf("WriteFile(result): %v", err)
+	}
+	promptResult := compactLatestResultForPrompt(path)
+	for _, want := range []string{"large.md", "content omitted (9000 bytes)"} {
+		if !strings.Contains(promptResult, want) {
+			t.Fatalf("compact result missing %q:\n%s", want, promptResult)
+		}
+	}
+	if strings.Contains(promptResult, strings.Repeat("x", 9000)) {
+		t.Fatalf("compact result should not include full artifact body")
 	}
 }
 
@@ -1718,6 +1780,25 @@ func TestGitBoundedDiffIncludesUntrackedSnippets(t *testing.T) {
 	for _, want := range []string{"untracked notes.txt", "hello from untracked file"} {
 		if !strings.Contains(diff, want) {
 			t.Fatalf("diff missing %q:\n%s", want, diff)
+		}
+	}
+}
+
+func TestGitContextSkipsRuntimeArtifacts(t *testing.T) {
+	root := initGitRepo(t)
+	if err := os.MkdirAll(filepath.Join(root, ".orxtr2", "current", "phases", "01-plan"), 0o755); err != nil {
+		t.Fatalf("MkdirAll(.orxtr2): %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, ".orxtr", "current"), 0o755); err != nil {
+		t.Fatalf("MkdirAll(.orxtr): %v", err)
+	}
+	writeFile(t, filepath.Join(root, ".orxtr2", "current", "phases", "01-plan", "large.md"), strings.Repeat("x", 9000))
+	writeFile(t, filepath.Join(root, ".orxtr", "current", "legacy.md"), "legacy runtime artifact\n")
+	diff := gitBoundedDiff(context.Background(), root, 4096)
+	stat := gitDiffStat(context.Background(), root)
+	for _, text := range []string{diff, stat} {
+		if strings.Contains(text, ".orxtr") || strings.Contains(text, strings.Repeat("x", 100)) {
+			t.Fatalf("runtime artifacts should be excluded from git context:\n%s", text)
 		}
 	}
 }

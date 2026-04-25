@@ -627,14 +627,13 @@ func (r Runtime) decideNext(ctx context.Context, routerModel config.ModelConfig,
 	}
 	detailJSON, _ := json.Marshal(detail)
 	statusJSON, _ := json.Marshal(status)
-	resultBytes, _ := os.ReadFile(latestResult)
 	engine := router.Engine{Broker: r.Broker, Model: routerModel, WorkspaceRoot: executionRoot}
 	return engine.Decide(ctx, router.Input{
 		DetailJSON:       string(detailJSON),
 		StatusJSON:       string(statusJSON),
 		PhaseCatalog:     phases,
 		Handoff:          handoff,
-		LatestResult:     string(resultBytes),
+		LatestResult:     compactLatestResultForPrompt(latestResult),
 		ArtifactPaths:    artifacts,
 		GitSummary:       gitSummary,
 		LastPhase:        lastPhase,
@@ -685,7 +684,7 @@ type acceptanceCommandResult struct {
 	ExitCode int
 }
 
-const maxPromptArtifactBytes = 8 * 1024
+const maxPromptArtifactBytes = 4 * 1024
 
 func acceptanceSummary(taskState, executionRoot string, results []acceptanceCommandResult) string {
 	if len(results) == 0 {
@@ -760,20 +759,16 @@ func buildPhasePrompt(detail request.Detail, phaseCfg config.PhaseConfig, status
 	sections = append(sections, fmt.Sprintf("Current phase: %s", phaseCfg.Name))
 	sections = append(sections, fmt.Sprintf("Purpose: %s", phaseCfg.Purpose))
 	sections = append(sections, fmt.Sprintf("Instructions: %s", phaseCfg.Instructions))
-	sections = append(sections, fmt.Sprintf("Required artifact: %s (return it in artifacts with this exact filename)", phaseCfg.OutputFile))
-	sections = append(sections, "Artifact rule: do not create or modify that artifact file in the workspace root; return it only via the structured artifacts field so orxtr2 can materialize it under .orxtr2/current/phases/.")
-	sections = append(sections, "Workspace hygiene: do not leave generated binaries, scratch notes, or temporary files in the repository tree. If you run build commands that would create local outputs, use a temporary output path or remove the artifact before finishing.")
+	sections = append(sections, fmt.Sprintf("Required artifact: %s (return this exact filename via structured artifacts only)", phaseCfg.OutputFile))
+	sections = append(sections, "Workspace hygiene: keep generated binaries and scratch files outside the repo root.")
 	sections = append(sections, "", "## Capability policy")
-	sections = append(sections, fmt.Sprintf("- write_files: `%t`", phaseCfg.Capabilities.WriteFiles))
-	sections = append(sections, fmt.Sprintf("- network: `%t`", phaseCfg.Capabilities.Network))
+	capLine := fmt.Sprintf("- write_files=`%t`; network=`%t`", phaseCfg.Capabilities.WriteFiles, phaseCfg.Capabilities.Network)
 	if len(phaseCfg.Capabilities.Commands) == 0 {
-		sections = append(sections, "- commands: not explicitly allowlisted")
+		capLine += "; commands=not explicitly allowlisted"
 	} else {
-		sections = append(sections, "- commands:")
-		for _, command := range phaseCfg.Capabilities.Commands {
-			sections = append(sections, "  - "+command)
-		}
+		capLine += "; commands=" + strings.Join(phaseCfg.Capabilities.Commands, " | ")
 	}
+	sections = append(sections, capLine)
 	if profile := readWorkspaceProfile(paths); profile != "" {
 		sections = append(sections, "", "## Workspace profile", profile)
 	}
@@ -842,10 +837,12 @@ func buildPhasePrompt(detail request.Detail, phaseCfg config.PhaseConfig, status
 			sections = append(sections, "- "+item)
 		}
 	}
-	sections = append(sections, "", "## Raw request", detail.RawRequest)
+	if shouldIncludeRawRequest(phaseCfg, detail) {
+		sections = append(sections, "", "## Raw request", detail.RawRequest)
+	}
 	if phaseCfg.Name != "plan" {
 		if handoff := readLatestHandoff(paths); handoff != "" {
-			sections = append(sections, "", "## AI handoff from previous phase", handoff)
+			sections = append(sections, "", "## AI handoff from previous phase", compactHandoffForPhasePrompt(handoff))
 		}
 		planContent := readPriorArtifact(paths, status, "plan.md")
 		if planContent != "" {
@@ -957,6 +954,39 @@ func buildPhasePrompt(detail request.Detail, phaseCfg config.PhaseConfig, status
 	return strings.TrimSpace(strings.Join(sections, "\n")) + "\n"
 }
 
+func shouldIncludeRawRequest(phaseCfg config.PhaseConfig, detail request.Detail) bool {
+	raw := strings.TrimSpace(detail.RawRequest)
+	if raw == "" {
+		return false
+	}
+	if phaseCfg.Name == "plan" {
+		return true
+	}
+	structured := strings.Join(append(append([]string{detail.Goal}, detail.Tasks...), detail.DoneWhen...), " ")
+	return strings.TrimSpace(structured) == ""
+}
+
+func compactHandoffForPhasePrompt(handoff string) string {
+	lines := strings.Split(strings.TrimSpace(handoff), "\n")
+	out := make([]string, 0, len(lines))
+	skip := false
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "## Goal" {
+			skip = true
+			continue
+		}
+		if skip && strings.HasPrefix(trimmed, "## ") {
+			skip = false
+		}
+		if skip {
+			continue
+		}
+		out = append(out, line)
+	}
+	return strings.TrimSpace(strings.Join(out, "\n"))
+}
+
 func buildEnvironmentContext(phaseCfg config.PhaseConfig, status provider.Status, fallbackProvider string) []string {
 	if status.OK {
 		return nil
@@ -1040,7 +1070,7 @@ func buildAIHandoffPrompt(detail request.Detail, phaseCfg config.PhaseConfig, re
 		"",
 		"## Structured result",
 		"```json",
-		prettyJSON(result),
+		prettyJSON(compactPromptResult(result)),
 		"```",
 	)
 	if len(artifacts) > 0 {
@@ -1159,6 +1189,30 @@ func buildHandoff(detail request.Detail, phaseCfg config.PhaseConfig, result Fin
 	}
 	lines = append(lines, "", "## Next expectation", result.NextAction)
 	return strings.Join(lines, "\n") + "\n"
+}
+
+func compactPromptResult(result FinalResult) FinalResult {
+	if len(result.Artifacts) == 0 {
+		return result
+	}
+	compacted := result
+	compacted.Artifacts = make(map[string]string, len(result.Artifacts))
+	for name, body := range result.Artifacts {
+		compacted.Artifacts[name] = fmt.Sprintf("content omitted (%d bytes)", len(body))
+	}
+	return compacted
+}
+
+func compactLatestResultForPrompt(path string) string {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	var result FinalResult
+	if err := json.Unmarshal(data, &result); err != nil {
+		return string(data)
+	}
+	return prettyJSON(compactPromptResult(result))
 }
 
 func evaluateQualityGate(detail request.Detail, cfg config.Config, status Status, terminalPhase config.PhaseConfig, result FinalResult, handoff string, decision router.Decision) QualityGate {
@@ -2103,11 +2157,26 @@ func gitTrackedFiles(ctx context.Context, executionRoot string, cached bool) []s
 	if cached {
 		args = append(args, "--cached")
 	}
-	return gitLines(ctx, executionRoot, args...)
+	return filterRuntimeGitPaths(gitLines(ctx, executionRoot, args...))
 }
 
 func gitUntrackedFiles(ctx context.Context, executionRoot string) []string {
-	return gitLines(ctx, executionRoot, "ls-files", "--others", "--exclude-standard")
+	return filterRuntimeGitPaths(gitLines(ctx, executionRoot, "ls-files", "--others", "--exclude-standard"))
+}
+
+func filterRuntimeGitPaths(files []string) []string {
+	if len(files) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(files))
+	for _, file := range files {
+		slashPath := strings.Trim(strings.TrimSpace(filepath.ToSlash(file)), "/")
+		if slashPath == ".orxtr" || slashPath == ".orxtr2" || strings.HasPrefix(slashPath, ".orxtr/") || strings.HasPrefix(slashPath, ".orxtr2/") {
+			continue
+		}
+		out = append(out, file)
+	}
+	return out
 }
 
 func gitLines(ctx context.Context, executionRoot string, args ...string) []string {
