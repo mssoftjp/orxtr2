@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "default_provider": "codex",
+  "worktree": {
+    "enabled": true,
+    "branch_prefix": "orxtr2/"
+  },
+  "acceptance": {
+    "commands": [
+      "go test ./...",
+      "tmp_dir=\"$(mktemp -d \"${TMPDIR:-/tmp}/orxtr2-go-build.XXXXXX\")\" && trap 'rm -rf \"$tmp_dir\"' EXIT && go build -o \"$tmp_dir\" ./cmd/orxtr2"
+    ],
+    "heuristic": "Go workspace detected: prefer go test ./... and a temporary-output go build for ./cmd/orxtr2 because cmd/orxtr2 is present."
+  },
+  "phases": []
+}

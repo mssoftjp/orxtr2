@@ -1,0 +1,13 @@
+#!/bin/sh
+
+set -eu
+
+if [ "${ORXTR2_SKIP_HOOKS:-}" = "1" ]; then
+	echo "Skipping pre-push checks because ORXTR2_SKIP_HOOKS=1"
+	exit 0
+fi
+
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX
+
+echo "Running pre-push checks: make ci"
+make ci
